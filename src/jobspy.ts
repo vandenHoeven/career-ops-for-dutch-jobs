@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { loadProfile } from './config.js';
 import { deduplicate } from './core.js';
 import { plainText } from './posting-parser.js';
+import { roleSearches, searchRoleFamily } from './role-search.js';
 import type { DiscoveryBatch, DiscoveryCandidate, DiscoverySource, DiscoverySourceArm, FetchContext, ProfileConfig, RawJob, WorkArrangement } from './types.js';
 
 export const JOBSPY_VERSION = '1.4.1';
@@ -22,6 +23,7 @@ export interface JobSpyRunOptions {
 
 export interface JobSpySourceOptions extends Omit<JobSpyRunOptions, 'query'> {
   query?: string; queries?: string[]; preferredCities?: string[];
+  includeProfileQueries?: boolean;
   maxPerSearch?: number; maxPerCity?: number; maxPerPlatform?: number;
 }
 
@@ -121,15 +123,38 @@ export function jobSpyQueryFromProfile(profile: ProfileConfig): string {
 }
 
 export function jobSpyQueriesFromProfile(profile: ProfileConfig): string[] {
-  const preferred = [...(profile.preferredRoleFamilies ?? []), ...(profile.acceptableRoleFamilies ?? []), ...Object.keys(profile.roleFamilies)];
-  const queries: string[] = [], seen = new Set<string>();
-  for (const family of preferred) {
-    if (seen.has(family)) continue;
-    seen.add(family);
-    const terms = [...new Set((profile.roleFamilies[family] ?? []).map(term => term.trim()).filter(Boolean))].slice(0, 3);
-    if (terms.length) queries.push(terms.map(term => term.includes(' ') ? `"${term}"` : term).join(' OR '));
-  }
-  return queries;
+  return roleSearches(profile).map(search => search.query);
+}
+
+type QueryOptions = Pick<JobSpySourceOptions, 'query' | 'queries' | 'includeProfileQueries'>;
+
+function jobSpySearches(profile: ProfileConfig, options: QueryOptions) {
+  const customQueries = (options.queries?.length ? options.queries : options.query ? [options.query] : []).map(value => value.trim()).filter(Boolean);
+  const custom = customQueries.map(query => ({ query, roleFamily: searchRoleFamily(query, profile) }));
+  const derived = options.includeProfileQueries || !custom.length ? roleSearches(profile) : [];
+  return [...new Map([...derived, ...custom].map(search => [search.query.toLowerCase().replaceAll('"', ''), search])).values()];
+}
+
+function configuredQueryOptions(): QueryOptions {
+  return {
+    queries: process.env.DIEGO_JOBSPY_QUERIES?.split(';').map(value => value.trim()).filter(Boolean),
+    query: process.env.DIEGO_JOBSPY_QUERY,
+    includeProfileQueries: process.env.DIEGO_JOBSPY_PROFILE_QUERIES !== 'false',
+  };
+}
+
+export function configuredJobSpyQueries(profile: ProfileConfig): string[] {
+  return jobSpySearches(profile, configuredQueryOptions()).map(search => search.query);
+}
+
+function cityQuery(profile: ProfileConfig, options: QueryOptions): string {
+  if (options.query?.trim()) return options.query.trim();
+  if (options.includeProfileQueries === false && options.queries?.length) return options.queries.join(' OR ');
+  return jobSpyQueryFromProfile(profile);
+}
+
+export function configuredJobSpyCityQuery(profile: ProfileConfig): string {
+  return cityQuery(profile, configuredQueryOptions());
 }
 
 export function jobSpyPreferredCitiesFromProfile(profile: ProfileConfig): string[] {
@@ -148,10 +173,15 @@ export function createJobSpySource(options: JobSpySourceOptions): DiscoverySourc
   const id = `jobspy-${options.site}`;
   let profile: ProfileConfig | undefined;
   const arms=async():Promise<DiscoverySourceArm[]>=>{
-    profile ??= await loadProfile();
-    const queries=(options.queries?.length?options.queries:options.query?[options.query]:jobSpyQueriesFromProfile(profile)).map(value=>value.trim()).filter(Boolean),broadQuery=options.query??jobSpyQueryFromProfile(profile),cities=options.preferredCities??jobSpyPreferredCitiesFromProfile(profile);
-    if(!queries.length||!broadQuery)throw new Error('CareerOps profile has no JobSpy search terms');
-    const rows=[...queries.map(query=>({query,location:options.location??'Netherlands',kind:'national-role'})),...cities.map(location=>({query:broadQuery,location,kind:'preferred-city'}))];
+    const activeProfile = profile ??= await loadProfile();
+    const queries = jobSpySearches(activeProfile, options);
+    const broadQuery = cityQuery(activeProfile, options);
+    const cities = options.preferredCities ?? jobSpyPreferredCitiesFromProfile(activeProfile);
+    if (!queries.length) throw new Error('CareerOps profile has no JobSpy search terms');
+    const rows = [
+      ...queries.map(search => ({ ...search, location: options.location ?? 'Netherlands', kind: 'national-role' })),
+      ...(broadQuery ? cities.map(location => ({ query: broadQuery, location, kind: 'preferred-city', roleFamily: searchRoleFamily(broadQuery, activeProfile) })) : []),
+    ];
     return rows.map(row=>{const key=createHash('sha256').update(`${options.site}|${row.kind}|${row.query}|${row.location}`).digest('hex').slice(0,16);return {id:`jobspy:${options.site}:${key}`,label:`${options.site} · ${row.location} · ${row.query}`,metadata:row};});
   };
   const runArm=async(_context:FetchContext,arm:DiscoverySourceArm,limit:number):Promise<DiscoveryBatch>=>{
@@ -192,12 +222,11 @@ export function configuredJobSpySources(): DiscoverySource[] {
   const maxPerSearch = Number(process.env.DIEGO_JOBSPY_MAX_PER_SEARCH) || undefined;
   const maxPerCity = Number(process.env.DIEGO_JOBSPY_MAX_PER_CITY) || undefined;
   const hoursOld = Number(process.env.DIEGO_JOBSPY_HOURS_OLD) || undefined;
-  const queries = process.env.DIEGO_JOBSPY_QUERIES?.split(';').map(value => value.trim()).filter(Boolean);
   const preferredCities = process.env.DIEGO_JOBSPY_PREFERRED_CITIES?.split(';').map(value => value.trim()).filter(Boolean);
   return requestedSites().filter(jobSpySiteAuthorized).map(site => createJobSpySource({
-    site, timeoutMs, maxPerPlatform, maxPerSearch, maxPerCity, hoursOld, queries, preferredCities,
+    site, timeoutMs, maxPerPlatform, maxPerSearch, maxPerCity, hoursOld, preferredCities,
+    ...configuredQueryOptions(),
     command: process.env.DIEGO_JOBSPY_COMMAND,
-    query: process.env.DIEGO_JOBSPY_QUERY,
     location: process.env.DIEGO_JOBSPY_LOCATION,
     countryIndeed: process.env.DIEGO_JOBSPY_COUNTRY,
   }));

@@ -77,6 +77,7 @@ export interface MatchEvidence {
   locationTerm: string;
   matchedFrom?: "title" | "description" | "structured";
   confidence?: "high" | "medium" | "low";
+  confirmedFit?: boolean;
   technicalTerms?: string[];
   fieldsInspected?: string[];
   enrichmentState?: EnrichmentStatus;
@@ -141,6 +142,7 @@ export interface ProfileConfig {
   acceptableRoleFamilies?: string[];
   technicalEvidenceTerms?: Record<string, string[]>;
   descriptionRoleTerms?: Record<string, string[]>;
+  evidenceRequiredTitleTerms?: Record<string, string[]>;
   broadCandidateTitleTerms?: string[];
   structuredRoleTerms?: Record<string, string[]>;
   minimumDescriptionTechnicalEvidence?: number;
@@ -198,14 +200,14 @@ export interface DiscoveryCandidate {
 }
 
 export interface DiscoverySourceArm { id:string; label:string; metadata?:Record<string,unknown>; }
-export interface DiscoveryBatch { candidates:DiscoveryCandidate[]; nextCursor:number; total?:number; arm?:DiscoverySourceArm; exhaustedReason?:"all-arms-queried"|"cooling-down"|"no-results"; }
+export interface DiscoveryBatch { candidates:DiscoveryCandidate[]; nextCursor:number; total?:number; arm?:DiscoverySourceArm; exhaustedReason?:"all-arms-queried"|"cooling-down"|"no-results"|"end-of-results"; }
 
 export interface DiscoverySource {
   id: string; label: string; license: string; kind: "board-directory" | "job-feed";
   experimental?: boolean;
   discover(context: FetchContext, cursor: number, limit: number): Promise<DiscoveryBatch>;
   listArms?():Promise<DiscoverySourceArm[]>;
-  discoverArm?(context:FetchContext,arm:DiscoverySourceArm,limit:number):Promise<DiscoveryBatch>;
+  discoverArm?(context:FetchContext,arm:DiscoverySourceArm,limit:number,cursor?:number):Promise<DiscoveryBatch>;
 }
 
 export type DiscoveryAttemptResult = "matched" | "no-netherlands-jobs" | "empty-board" | "unsupported" | "board-not-found" | "timeout" | "rate-limited" | "network-error" | "parse-error" | "invalid-record";

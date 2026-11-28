@@ -1,0 +1,20 @@
+services:
+  diego:
+    build:
+      context: .
+    env_file:
+      - path: .env.local
+        required: false
+    environment:
+      DIEGO_HOST: 0.0.0.0
+      DIEGO_DATA_DIR: /app/data
+      DIEGO_JOBSPY_COMMAND: /opt/jobspy/bin/jobspy
+      PORT: 4310
+    ports:
+      - "127.0.0.1:4310:4310"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+    init: true
+    shm_size: 1gb
+    restart: "no"

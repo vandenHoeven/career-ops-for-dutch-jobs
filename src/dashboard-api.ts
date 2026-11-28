@@ -6,7 +6,7 @@ import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, extname, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Store, type JobQuery } from "./database.js";
-import { adaptiveDiscoveryPreview } from "./discovery.js";
+import { adaptiveDiscoveryPreview, adaptiveDiscoveryRunForecast } from "./discovery.js";
 import { validateDiscoveryDuration } from "./adaptive-discovery.js";
 import { DiscoveryWorkerManager } from "./discovery-worker-manager.js";
 import { dataDir, loadProfile, projectRoot, saveProfile } from "./config.js";
@@ -24,7 +24,7 @@ const json = (res: ServerResponse, status: number, value: unknown) => { res.writ
 const num = (url: URL, key: string) => { const raw = url.searchParams.get(key); if (raw === null) return undefined; const value = Number(raw); return Number.isFinite(value) ? value : undefined; };
 async function input(req: IncomingMessage): Promise<any> { const chunks: Buffer[] = []; let size = 0; for await (const chunk of req) { size += chunk.length; if (size > 1_000_000) throw new Error("Request body is too large"); chunks.push(chunk); } return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}; }
 async function fileInput(req: IncomingMessage): Promise<Buffer> { const chunks: Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>25*1024*1024)throw Object.assign(new Error("File exceeds the 25 MB limit"),{statusCode:413});chunks.push(chunk)}return Buffer.concat(chunks); }
-function compact(row: any): any { const { raw_json, description, match_evidence_json, score_breakdown_json, location_access_json, ...rest } = row; const evidence=match_evidence_json?JSON.parse(match_evidence_json):null; return { ...rest, locationAccess:location_access_json?JSON.parse(location_access_json):null,matchState:row.match_state,uncertaintyReasons:JSON.parse(row.uncertainty_reasons_json??'[]'),matchedFrom:evidence?.matchedFrom??null, matchConfidence:evidence?.confidence??null, summary: row.summary ?? (description ? String(description).slice(0, 240) : null) }; }
+function compact(row: any): any { const { raw_json, description, match_evidence_json, score_breakdown_json, location_access_json, ...rest } = row; const evidence=match_evidence_json?JSON.parse(match_evidence_json):null; return { ...rest, locationAccess:location_access_json?JSON.parse(location_access_json):null,matchState:row.match_state,confirmedFit:row.match_state==='strong'||evidence?.confirmedFit===true,uncertaintyReasons:JSON.parse(row.uncertainty_reasons_json??'[]'),matchedFrom:evidence?.matchedFrom??null, matchConfidence:evidence?.confidence??null, summary: row.summary ?? (description ? String(description).slice(0, 240) : null) }; }
 function detail(row: any): any { return { ...row, raw: row.raw_json ? JSON.parse(row.raw_json) : null, matchEvidence: row.match_evidence_json ? JSON.parse(row.match_evidence_json) : null, scoreBreakdown: row.score_breakdown_json ? JSON.parse(row.score_breakdown_json) : null, locationAccess:row.location_access_json?JSON.parse(row.location_access_json):null,raw_json: undefined, match_evidence_json: undefined, score_breakdown_json: undefined,location_access_json:undefined }; }
 function required(store: Store, id: string): any { const job = store.job(id); if (!job) throw Object.assign(new Error("Job not found"), { statusCode: 404 }); return job; }
 function jobQuery(url: URL): JobQuery { const boolean = (key: string) => url.searchParams.has(key) ? url.searchParams.get(key) === "true" : undefined, list=(key:string)=>url.searchParams.getAll(key).flatMap(value=>value.split(",")).filter(Boolean); return { matchState: (url.searchParams.get("matchState")??undefined) as any, q: url.searchParams.get("q") ?? undefined, company: url.searchParams.get("company") ?? undefined, location: url.searchParams.get("location") ?? undefined, locationAccess: (url.searchParams.get("locationAccess")??undefined) as JobQuery["locationAccess"], provider: url.searchParams.get("provider") ?? undefined, sourceId: url.searchParams.get("sourceId") ?? undefined, roleFamily: url.searchParams.get("roleFamily") ?? undefined, status: url.searchParams.get("status") as any, remote: url.searchParams.get("workArrangement") ?? undefined, minScore: num(url, "minScore"), reviewStates: list("reviewState") as ReviewState[], applicationStages: list("applicationStage") as ApplicationStage[], seniority: url.searchParams.get("seniority") ?? undefined, eligibility: (url.searchParams.get("eligibility") ?? undefined) as any, postedFrom: url.searchParams.get("postedFrom") ?? undefined, postedTo: url.searchParams.get("postedTo") ?? undefined, firstSeenFrom: url.searchParams.get("firstSeenFrom") ?? undefined, firstSeenTo: url.searchParams.get("firstSeenTo") ?? undefined, postedAvailable: boolean("postedAvailable"), sort: url.searchParams.get("sort") ?? undefined, limit: num(url, "limit"), offset: num(url, "offset") }; }
@@ -33,11 +33,11 @@ async function asset(pathname: string, res: ServerResponse): Promise<boolean> { 
 export function createDashboardApi(store = new Store()) {
   store.recoverOrphanedDiscoveryRuns();
   let open=true;
-  const idleEnrichment=createIdleEnrichmentRunner(store,()=>store.hasActiveDiscoveryRun());
+  const idleEnrichment=createIdleEnrichmentRunner(store);
   const runner=new DiscoveryWorkerManager({
     onUnexpectedExit:(id,message)=>store.failDiscoveryRun(id,message),
     onForcedStop:id=>store.interruptDiscoveryRun(id),
-    onSettled:()=>{if(open)idleEnrichment.kick();},
+    onSettled:idleEnrichment.wake,
   });
   const server=createServer(async (req, res) => {
     try {
@@ -78,7 +78,11 @@ export function createDashboardApi(store = new Store()) {
         return json(res, result.importStatus === "new" ? 201 : 200, { ...result, job: detail(required(store, result.jobId)) });
       }
       if (method === "GET" && url.pathname === "/api/v1/discovery/plan") return json(res,200,await adaptiveDiscoveryPreview(store,url.searchParams.get("durationMinutes")??10));
-      if (method === "POST" && url.pathname === "/api/v1/discovery/forecast") { const body=await input(req);return json(res,200,await adaptiveDiscoveryPreview(store,body.durationMinutes)); }
+      if (method === "POST" && url.pathname === "/api/v1/discovery/forecast") {
+        const body = await input(req), preview = await adaptiveDiscoveryPreview(store, body.durationMinutes);
+        store.saveAdaptiveForecastPreview(preview.durationMinutes, preview.forecast);
+        return json(res, 200, preview);
+      }
       if (method === "GET" && url.pathname === "/api/v1/discovery/status") { const run=store.activeDiscoverySummary();return json(res,200,{active:Boolean(run),run}); }
       if (method === "GET" && url.pathname === "/api/v1/discovery/active") return json(res,200,store.activeDiscoveryRun());
       if (method === "GET" && url.pathname === "/api/v1/discovery/runs") return json(res, 200, { items: store.discoveryRuns() });
@@ -92,7 +96,32 @@ export function createDashboardApi(store = new Store()) {
       const sourcePerformance=url.pathname.match(/^\/api\/v1\/source-performance\/([^/]+)$/); if(method==="GET"&&sourcePerformance){const window=url.searchParams.get("window")==="lifetime"?"lifetime":"30d";return json(res,200,store.sourcePerformanceDetail(decodeURIComponent(sourcePerformance[1]),window));}
       if(method==="GET"&&url.pathname==="/api/v1/coverage/benchmark")return json(res,200,store.benchmarkCoverage());
       if(method==="GET"&&url.pathname==="/api/v1/coverage/overlap")return json(res,200,store.coverageOverlap(url.searchParams.get("window")==="lifetime"?"lifetime":"30d"));
-      if (method === "POST" && url.pathname === "/api/v1/discovery") { const body=await input(req),durationMinutes=validateDiscoveryDuration(body.durationMinutes);store.recoverStaleDiscoveryRuns();const id=randomUUID(),claim=store.claimTimedDiscoveryRun(id,durationMinutes*60_000);if(!claim.claimed)return json(res,409,{error:"A discovery run is already active",activeRun:claim.activeRun});idleEnrichment.pause();try{const preview=await adaptiveDiscoveryPreview(store,durationMinutes);store.saveAdaptiveRunForecast(id,durationMinutes,preview.forecast);runner.start(id,durationMinutes);}catch(error){store.failDiscoveryRun(id,error instanceof Error?error.message:String(error));idleEnrichment.kick();throw error;}return json(res,202,{id,status:"starting",mode:"adaptive",durationMinutes,deadlineAt:new Date(Date.now()+durationMinutes*60_000).toISOString()}); }
+      if (method === "POST" && url.pathname === "/api/v1/discovery") {
+        const body = await input(req), durationMinutes = validateDiscoveryDuration(body.durationMinutes);
+        store.recoverStaleDiscoveryRuns();
+        const id = randomUUID(), claim = store.claimTimedDiscoveryRun(id, durationMinutes * 60_000);
+        if (!claim.claimed) return json(res, 409, { error: "A discovery run is already active", activeRun: claim.activeRun });
+        idleEnrichment.pause();
+        try {
+          const forecast = adaptiveDiscoveryRunForecast(store, durationMinutes);
+          store.saveAdaptiveRunForecast(id, durationMinutes, forecast);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            store.recordDiscoveryEvent(id, { phase: "planning", type: "forecast-snapshot-failed", level: "error", message });
+          } catch (traceError) {
+            console.error("Could not record discovery forecast failure:", message, traceError);
+          }
+        }
+        try {
+          runner.start(id, durationMinutes);
+        } catch (error) {
+          store.failDiscoveryRun(id, error instanceof Error ? error.message : String(error));
+          idleEnrichment.wake();
+          throw error;
+        }
+        return json(res, 202, { id, status: "starting", mode: "adaptive", durationMinutes, deadlineAt: new Date(Date.now() + durationMinutes * 60_000).toISOString() });
+      }
       if (url.pathname.startsWith("/api/")) return json(res, 404, { error: "Not found" });
       if (method === "GET" && await asset(url.pathname, res)) return;
       return json(res, 404, { error: "Not found" });
@@ -103,9 +132,9 @@ export function createDashboardApi(store = new Store()) {
   return server;
 }
 
-export function startDashboardApi(port = 4310): void {
+export function startDashboardApi(port = 4310, host = "127.0.0.1"): void {
   const server=createDashboardApi(),shutdown=()=>server.close();
   process.once("SIGINT",shutdown);process.once("SIGTERM",shutdown);
   server.on("close",()=>{process.removeListener("SIGINT",shutdown);process.removeListener("SIGTERM",shutdown);});
-  server.listen(port,"127.0.0.1",()=>console.log(`Diego Career Ops: http://127.0.0.1:${port}`));
+  server.listen(port,host,()=>console.log(`Diego Career Ops: http://${host === "::" ? `[${host}]` : host}:${port}`));
 }

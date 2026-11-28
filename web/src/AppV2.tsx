@@ -17,6 +17,7 @@ import LocationSettings from "./LocationSettings";
 import "./location-settings.css";
 import { EmployerDetail, EmployersPage } from "./EmployerIntelligence";
 import { SourceDetail, SourcesPage } from "./SourceIntelligence";
+import { DiscoveryForecast, useDiscoveryPreview } from "./DiscoveryForecast";
 import {
   DiscoveryRunningBanner,
   DiscoveryStatusProvider,
@@ -97,7 +98,7 @@ function Page({
     </>
   );
 }
-function useData<T>(path: string) {
+function useData<T>(path: string | undefined) {
   const [tick, setTick] = useState(0),
     [state, setState] = useState<{
       data?: T;
@@ -106,6 +107,10 @@ function useData<T>(path: string) {
     }>({ loading: true });
   const loadingRef = useRef(false);
   useEffect(() => {
+    if (!path) {
+      setState({ loading: false });
+      return;
+    }
     let live = true;
     loadingRef.current = true;
     setState((s) => ({ ...s, loading: true, error: undefined }));
@@ -213,7 +218,7 @@ function JobTable({
               </td>
               <td>
                 <strong>{job.title}</strong>
-                <small>{job.company}</small><span className={`match-label ${job.match_state==='possible'?'possible':'strong'}`}>{job.hard_excluded?'Excluded':job.match_state==='possible'?'Possible match':'Strong match'}</span>
+                <small>{job.company}</small><span className={`match-label ${job.match_state==='possible'?'possible':'strong'}`}>{job.hard_excluded?'Excluded':job.match_state==='possible'?job.confirmedFit?'Confirmed fit':'Possible match':'Strong match'}</span>
                 {job.matchedFrom && job.matchedFrom !== 'title' && <small title="This role qualified through evidence beyond its title; the points ledger explains the confidence deduction.">{job.matchedFrom} match · {job.matchConfidence} confidence</small>}
               </td>
               <td>
@@ -273,7 +278,7 @@ function JobTable({
 
 function Jobs() {
   const location=useLocation(),navigate=useNavigate(),params=new URLSearchParams(location.search),
-    q=params.get("q")??"",matchState=params.get("matchState")??"",role=params.get("roleFamily")??"",provider=params.get("provider")??"",work=params.get("workArrangement")??"",locationAccess=params.get("locationAccess")??"",sort=params.get("sort")??"score",view=params.get("view")??"new",reviewStates=(params.get("reviewState")??"").split(",").filter(Boolean),applicationStages=(params.get("applicationStage")??"").split(",").filter(Boolean),size=params.get("size")??"50",page=Number(params.get("page")??0);
+    q=params.get("q")??"",matchState=params.get("matchState")??"",role=params.get("roleFamily")??"",provider=params.get("provider")??"",work=params.get("workArrangement")??"",locationAccess=params.get("locationAccess")??"",sort=params.get("sort")??(q.trim()?"relevance":"score"),view=params.get("view")??"new",reviewStates=(params.get("reviewState")??"").split(",").filter(Boolean),applicationStages=(params.get("applicationStage")??"").split(",").filter(Boolean),size=params.get("size")??"50",page=Number(params.get("page")??0);
   const [selected,setSelected]=useState<Set<string>>(()=>new Set(JSON.parse(sessionStorage.getItem("jobs:selected")??"[]"))),[loaded,setLoaded]=useState(Number(sessionStorage.getItem("jobs:loaded")??50));
   const update=(values:Record<string,string>,keepPage=false)=>{const next=new URLSearchParams(location.search);Object.entries(values).forEach(([key,value])=>value?next.set(key,value):next.delete(key));if(!keepPage)next.delete("page");setSelected(new Set());setLoaded(50);navigate(`/jobs?${next}`)};
   const viewDefaults:Record<string,Record<string,string>>={new:{reviewState:"new",applicationStage:"",status:"active"},saved:{reviewState:"",applicationStage:"saved,preparing",status:""},submitted:{reviewState:"",applicationStage:"applied,screening,interview,second_interview,assessment,offer,hired",status:""},declined:{reviewState:"declined",applicationStage:"",status:""},active:{reviewState:"new,reviewed",applicationStage:"",status:"active"},expired:{reviewState:"",applicationStage:"",status:"expired"}};
@@ -314,7 +319,9 @@ function Jobs() {
           <option value="">All role families</option>
           <option value="data-science">Data science</option>
           <option value="machine-learning">Machine learning</option>
+          <option value="ai-engineer">Applied AI</option>
           <option value="data-analytics">Data analytics</option>
+          <option value="decision-analytics">Decision analytics</option>
           <option value="quantitative">Quantitative</option>
           <option value="operations-research">Operations research</option>
           <option value="research">Research</option>
@@ -337,6 +344,7 @@ function Jobs() {
           <option>browser</option>
         </select>
         <select value={sort} onChange={e=>update({sort:e.target.value})}>
+          {(q.trim() || sort === "relevance") && <option value="relevance">Search relevance</option>}
           <option value="score">Score ↓</option>
           <option value="scoreAsc">Score ↑</option>
           <option value="posted">Posted date ↓</option>
@@ -509,7 +517,17 @@ function Applications(){
       const groupItems=items.filter((item:any)=>group.stages.includes(item.stage)),isCollapsed=Boolean(group.closed&&collapsed[group.key]);
       return <section className={`${group.closed?"closed ":""}${isCollapsed?"collapsed":""}`} key={group.key} data-stage={group.key} onDragOver={e=>e.preventDefault()} onDrop={e=>{const item=items.find((x:any)=>x.job_id===e.dataTransfer.getData("text/job"));if(item)void move(item,group.dropStage)}}>
         <header><h2>{group.label}</h2><span>{groupItems.length}</span>{group.closed&&<button type="button" title={`${isCollapsed?"Expand":"Collapse"} ${group.label}`} aria-label={`${isCollapsed?"Expand":"Collapse"} ${group.label}`} onClick={()=>toggleColumn(group.key)}>{isCollapsed?"›":"‹"}</button>}</header>
-        <div>{groupItems.map((item:any)=><article className="application-card" draggable onDragStart={e=>e.dataTransfer.setData("text/job",item.job_id)} key={item.job_id}><Link to={`/jobs/${item.job_id}`}><strong>{item.title}</strong><span>{item.company}</span></Link><div><span className={`state-badge stage-${item.stage}`}>{stageLabel(item.stage)}</span><Score job={item}/></div><dl><dt>Applied</dt><dd>{date(item.applied_at)}</dd><dt>Follow-up</dt><dd>{date(item.next_follow_up_at)}</dd><dt>Documents</dt><dd>{item.document_count}</dd></dl><select aria-label={`Exact stage for ${item.title}`} value={item.stage} onChange={e=>move(item,e.target.value)}>{stageOptions}</select></article>)}</div>
+        <div>{groupItems.map((item:any)=><article className="application-card" draggable onDragStart={e=>e.dataTransfer.setData("text/job",item.job_id)} key={item.job_id}>
+          <Link to={`/jobs/${item.job_id}`}><strong>{item.title}</strong><span>{item.company}</span></Link>
+          <div><span className={`state-badge stage-${item.stage}`}>{stageLabel(item.stage)}</span><Score job={item}/></div>
+          <dl>
+            <dt>Applied</dt><dd>{date(item.applied_at)}</dd>
+            <dt>Moved to {stageLabel(item.stage)}</dt>
+            <dd>{item.stage_changed_at ? <time dateTime={item.stage_changed_at}>{date(item.stage_changed_at)}</time> : "Stage date unavailable"}</dd>
+            <dt>Documents</dt><dd>{item.document_count}</dd>
+          </dl>
+          <select aria-label={`Exact stage for ${item.title}`} value={item.stage} onChange={e=>move(item,e.target.value)}>{stageOptions}</select>
+        </article>)}</div>
       </section>
     })}</div>:<div className="application-table"><table><thead><tr><th>Role</th><th>Stage</th><th>Score</th><th>Applied</th><th>Follow-up</th><th>Documents</th><th>Updated</th></tr></thead><tbody>{items.map((item:any)=><tr key={item.job_id}><td><Link to={`/jobs/${item.job_id}`}><strong>{item.title}</strong><small>{item.company}</small></Link></td><td><select value={item.stage} onChange={e=>move(item,e.target.value)}>{stageOptions}</select></td><td>{item.overall_score??"—"}</td><td>{date(item.applied_at)}</td><td>{date(item.next_follow_up_at)}</td><td>{item.document_count}</td><td>{date(item.updated_at)}</td></tr>)}</tbody></table></div>}
   </Page>
@@ -581,7 +599,7 @@ function JobDetail() {
       {j.application&&<section className="application-activity evidence-section"><div className="section-heading"><div><p>Application trace</p><h2>Status history</h2></div><span className="state-badge">Current: {stageLabel(j.application.stage)}</span></div><div className="application-timeline">{j.transitions?.map((item:any,index:number)=><article key={item.id}><i/><div><strong>{stageLabel(item.to_stage)}</strong><p>{item.from_stage?`Changed from ${stageLabel(item.from_stage)}`:"Application tracking started"}</p><time>{new Date(item.occurred_at).toLocaleString("en-NL",{dateStyle:"medium",timeStyle:"short"})}</time>{index===0&&<span>Current status</span>}</div></article>)}</div></section>}
       <DecisionHistory id={id!}/><p>{JSON.parse(j.uncertainty_reasons_json??'[]').map(reasonLabel).join(' · ')}</p><section className="evidence-section">
         <div className="section-heading">
-          <div><p>{j.match_state==='possible'?'Possible match ? evidence needs review':'Qualification evidence'}</p><h2>Why this job entered the ranked list</h2></div>
+          <div><p>{j.matchEvidence?.confirmedFit?'Confirmed fit':j.match_state==='possible'?'Possible match ? evidence needs review':'Qualification evidence'}</p><h2>Why this job entered the ranked list</h2></div>
         </div>
         <div className="date-grid">
           <article><span>Matched from</span><strong>{j.matchEvidence?.matchedFrom || (j.match_state==='possible'?"Pending evidence":"Historical title match")}</strong><small>{j.matchEvidence?.confidence || "Confidence unavailable"}</small></article>
@@ -1038,29 +1056,34 @@ export function countdownSeconds(deadlineAt:string|undefined,fallback:number,now
   return Number.isFinite(deadline)?Math.max(0,Math.ceil((deadline-now)/1000)):Math.max(0,Math.ceil(fallback));
 }
 function Discovery(){
-  const durations=[5,10,20,30] as const,[durationMinutes,setDurationMinutes]=useState<number>(10),[startError,setStartError]=useState<string>(),[enrichmentStarting,setEnrichmentStarting]=useState(false),[enrichmentMessage,setEnrichmentMessage]=useState<string>(),[manualUrl,setManualUrl]=useState(""),[manualLoading,setManualLoading]=useState(false),[manualError,setManualError]=useState<string>(),[manualResult,setManualResult]=useState<any>(),[clockNow,setClockNow]=useState(Date.now());
+  const [durationMinutes,setDurationMinutes]=useState<number>(10),[starting,setStarting]=useState(false),[startError,setStartError]=useState<string>(),[enrichmentStarting,setEnrichmentStarting]=useState(false),[enrichmentMessage,setEnrichmentMessage]=useState<string>(),[manualUrl,setManualUrl]=useState(""),[manualLoading,setManualLoading]=useState(false),[manualError,setManualError]=useState<string>(),[manualResult,setManualResult]=useState<any>(),[clockNow,setClockNow]=useState(Date.now());
   const {activeRun,announceStarted}=useDiscoveryStatus(),active=activeRun?.id,lastActiveId=useRef<string|undefined>(undefined);
-  const preview=useData<any>(`/api/v1/discovery/plan?durationMinutes=${durationMinutes}`),history=useData<any>("/api/v1/discovery/runs"),enrichment=useData<any>("/api/v1/enrichment/queue"),run=useData<any>(active?`/api/v1/discovery/runs/${active}`:"/api/v1/discovery/runs/none"),activeDetail=run.data?.id===active?run.data:activeRun;
-  useEffect(()=>{if(active){lastActiveId.current=active;return}if(lastActiveId.current){lastActiveId.current=undefined;history.reload();enrichment.reload()}},[active]);
+  const preview=useDiscoveryPreview(),history=useData<any>("/api/v1/discovery/runs"),enrichment=useData<any>("/api/v1/enrichment/queue"),run=useData<any>(active?`/api/v1/discovery/runs/${active}`:undefined),activeDetail=run.data?.id===active?run.data:activeRun;
+  useEffect(()=>{if(active){lastActiveId.current=active;return}if(lastActiveId.current){lastActiveId.current=undefined;history.reload();enrichment.reload();preview.reload()}},[active]);
   useEffect(()=>{if(!active)return;const timer=setInterval(run.reload,2000);return()=>clearInterval(timer)},[active]);
   useEffect(()=>{if(!active)return;setClockNow(Date.now());const timer=setInterval(()=>setClockNow(Date.now()),1000);return()=>clearInterval(timer)},[active]);
   useEffect(()=>{const timer=setInterval(enrichment.reload,5000);return()=>clearInterval(timer)},[]);
-  const start=async()=>{setStartError(undefined);try{const result=await api<any>("/api/v1/discovery",{method:"POST",body:JSON.stringify({durationMinutes})});announceStarted(result)}catch(error){if(error instanceof ApiError&&error.status===409&&error.data?.activeRun?.id){announceStarted(error.data.activeRun);return}setStartError(error instanceof Error?error.message:String(error))}};
+  const start = async () => {
+    if (starting || active) return;
+    setStarting(true);
+    setStartError(undefined);
+    try {
+      const result = await api<any>("/api/v1/discovery", { method: "POST", body: JSON.stringify({ durationMinutes }) });
+      announceStarted(result);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.data?.activeRun?.id) announceStarted(error.data.activeRun);
+      else setStartError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStarting(false);
+    }
+  };
   const runDueEnrichment=async()=>{setEnrichmentStarting(true);setEnrichmentMessage(undefined);try{const result=await api<any>("/api/v1/enrichment/queue/process",{method:"POST"});setEnrichmentMessage(result.status==="scheduled"?`Starting ${result.eligibleCount} due description${result.eligibleCount===1?"":"s"}.`:result.status==="running"?"Description enrichment is already running.":result.status==="waiting"?"Nothing is due yet; automatic retry remains scheduled.":"No description work is due.");await enrichment.reload()}catch(error){setEnrichmentMessage(error instanceof Error?error.message:String(error))}finally{setEnrichmentStarting(false)}};
   const addManual=async(event:React.FormEvent)=>{event.preventDefault();setManualLoading(true);setManualError(undefined);setManualResult(undefined);try{const result=await api<any>("/api/v1/discovery/manual",{method:"POST",body:JSON.stringify({url:manualUrl,saveToPipeline:true})});setManualResult(result);setManualUrl("");history.reload()}catch(error){setManualError(error instanceof Error?error.message:String(error))}finally{setManualLoading(false)}};
-  const forecast=preview.data?.forecast,forecastRows=forecast?.durations??[],waitingOptions=preview.data?.waitingOptions??[],bestWaiting=waitingOptions.find((item:any)=>item.recommended)??waitingOptions[0],adaptive=activeDetail?.adaptive,remaining=countdownSeconds(adaptive?.deadlineAt,Number(adaptive?.remainingSeconds??0),clockNow),totalSeconds=Math.max(1,Number(adaptive?.durationMinutes??durationMinutes)*60),elapsed=Math.max(0,totalSeconds-remaining);
-  return <Page eyebrow="Adaptive collection" title="Discovery" actions={<button className="primary" disabled={!!active||preview.loading} onClick={start}>Start {durationMinutes}-minute discovery</button>}>
+  const adaptive=activeDetail?.adaptive,remaining=countdownSeconds(adaptive?.deadlineAt,Number(adaptive?.remainingSeconds??0),clockNow),totalSeconds=Math.max(1,Number(adaptive?.durationMinutes??durationMinutes)*60),elapsed=Math.max(0,totalSeconds-remaining);
+  return <Page eyebrow="Adaptive collection" title="Discovery" actions={<button className="primary" disabled={!!active||starting} onClick={start}>{starting ? "Starting discovery…" : `Start ${durationMinutes}-minute discovery`}</button>}>
     <div className={`enrichment-status ${enrichment.data?.runnerStatus?.state??"loading"}`}><div className="enrichment-status-head"><span className="enrichment-live-dot"/><div><strong>Description enrichment</strong><p>{enrichment.data?.runnerStatus?.state??"loading"} · {enrichment.data?.summary?.eligibleNow??0} ready · {enrichment.data?.summary?.coolingDown??0} cooling down</p></div><button onClick={runDueEnrichment} disabled={enrichmentStarting||!!active||enrichment.data?.runnerStatus?.state==="running"||enrichment.data?.runnerStatus?.state==="paused"||!(enrichment.data?.summary?.eligibleNow>0)}>{enrichmentStarting?"Starting...":"Run due now"}</button></div>{enrichmentMessage&&<p className="enrichment-message">{enrichmentMessage}</p>}</div>
     <section className="evidence-section adaptive-plan">
-      <div className="section-heading"><div><p>Choose processing time</p><h2>Adaptive discovery</h2></div><small>The scheduler continuously moves workers toward sources producing new, recent, strong Netherlands matches.</small></div>
-      <div className="duration-presets forecast-options" role="radiogroup" aria-label="Discovery processing time">{durations.map(value=>{const row=forecastRows.find((item:any)=>item.durationMinutes===value);return <label className={`${durationMinutes===value?"selected":""} ${row?.bestValue?"best-value":""}`} key={value}><input type="radio" name="duration" checked={durationMinutes===value} disabled={!!active} onChange={()=>setDurationMinutes(value)}/><span><strong>{value} minutes {row?.bestValue&&<em>Best value</em>}</strong><b>{row?`~${row.expectedFreshStrongMatches} fresh strong`:"Calculating..."}</b>{row&&<small>Likely {row.likelyRange.lower}–{row.likelyRange.upper} · {row.probabilityAtLeastOne}% chance ≥1 · {row.probabilityAtLeastFive}% chance ≥5 · {row.expectedPerMinute}/min</small>}</span></label>})}</div>
-      {preview.loading?<Loading/>:preview.error?<div className="error">{preview.error}</div>:<>
-        <div className="adaptive-forecast"><article><span>Selected forecast</span><strong>~{forecast?.selectedForecast?.expectedFreshStrongMatches??0}</strong><small>Fresh strong matches posted within 7 days · likely {forecast?.selectedForecast?.likelyRange?.lower??0}–{forecast?.selectedForecast?.likelyRange?.upper??0}</small></article><article><span>Forecast status</span><strong>{forecast?.confidence??"Early estimate"}</strong><small>{forecast?.trainingRuns??0} compatible terminal runs · strategy v{forecast?.strategyVersion??3}</small></article><article><span>Best time</span><strong>{bestWaiting?.label??"Now"}</strong><small>{bestWaiting?`Best-value ${bestWaiting.bestDurationMinutes}-minute run · ~${bestWaiting.expectedFreshStrongMatches} fresh strong`:"Collecting recovery evidence"}</small></article></div>
-        {forecast?.warnings?.map((warning:string)=><p className="forecast-warning" key={warning}>{warning}</p>)}
-        {(forecast?.reasons??[]).map((reason:string)=><p className="forecast-reason" key={reason}>{reason}</p>)}
-        <div className="waiting-options">{waitingOptions.map((item:any)=><article className={item===bestWaiting?"recommended":""} key={item.hours}><strong>{item.label}</strong><span>~{item.expectedFreshStrongMatches} fresh strong</span><small>{item.probabilityAtLeastFive}% chance of at least 5 · best-value {item.bestDurationMinutes} min</small></article>)}</div>
-        <div className="adaptive-ranking"><div className="section-heading"><div><p>Starting evidence</p><h3>Current arm ranking</h3></div><small>Rankings change after every completed pull.</small></div>{(forecast?.arms??[]).map((arm:any,index:number)=><article key={arm.armId}><b>{index+1}</b><div><strong>{arm.label}</strong><small>{arm.reason} · {arm.evidence} evidence</small></div><span>{arm.expectedRewardPerMinute.toFixed(2)} fresh strong/min</span></article>)}</div>
-      </>}
+      <DiscoveryForecast preview={preview} durationMinutes={durationMinutes} onDurationChange={setDurationMinutes} disabled={!!active || starting} />
       {startError&&<div className="error">{startError}</div>}
       {active&&<div className="adaptive-active">
         <div className="run-status"><span className="phase-label">{activeDetail?.phase??"starting"}</span><strong>{activeDetail?.phase_message??"Starting adaptive scheduler…"}</strong><small>{adaptive?.currentConcurrency??4} adaptive workers · deadline {adaptive?.deadlineAt?new Date(adaptive.deadlineAt).toLocaleTimeString("en-NL",{hour:"2-digit",minute:"2-digit"}):"calculating"}</small></div>
@@ -1068,7 +1091,7 @@ function Discovery(){
         <progress value={elapsed} max={totalSeconds}/><button onClick={()=>api(`/api/v1/discovery/runs/${active}/cancel`,{method:"POST"})}>Cancel safely</button>
         <div className="run-composition"><span><b>{activeDetail?.useful_match_count??0}</b> fresh strong matches ≤7 days</span><span><b>{activeDetail?.new_strong_count??0}</b> strong matches total</span><span><b>{activeDetail?.recent_30_count??0}</b> 8–30 days, ignored</span><span><b>{activeDetail?.recent_60_count??0}</b> 31–60 days, ignored</span><span><b>{activeDetail?.unknown_date_count??0}</b> unknown date, ignored</span><span><b>{activeDetail?.processed_count??0}</b> processed</span></div>
         <section className="worker-section"><h3>Active workers</h3><div className="worker-grid">{(activeDetail?.active_tasks??[]).map((task:any)=><article key={task.candidate_id}><div><span>{task.worker_id}</span><b>{String(task.stage).replaceAll("-"," ")}</b></div><strong>{task.job_title||task.company}</strong><small>{task.source_id} · {task.provider||"feed"}</small><p>{task.detail}</p></article>)}</div></section>
-        <section className="adaptive-decisions"><h3>Recent scheduler decisions</h3>{(adaptive?.pulls??[]).slice(0,8).map((pull:any,index:number)=><article key={`${pull.started_at}-${index}`}><strong>{pull.label}</strong><span>{pull.returned} returned · {pull.queued_unique} uniquely queued · {pull.duplicates} true duplicates · {duration(pull.duration_ms)}</span><small>{pull.metadata?.exhaustedReason?`Status: ${String(pull.metadata.exhaustedReason).replaceAll("-"," ")} · `:""}Priority {Number(pull.metadata?.priorityScore??0).toFixed(2)} · expected {Number(pull.metadata?.expectedRewardPerMinute??0).toFixed(2)} fresh strong/min</small></article>)}</section>
+        <section className="adaptive-decisions"><h3>Recent scheduler decisions</h3>{(adaptive?.pulls??[]).slice(0,8).map((pull:any,index:number)=><article key={`${pull.started_at}-${index}`}><strong>{pull.label}</strong><span>{pull.returned} returned · {pull.queued_unique} uniquely queued · {pull.duplicates} true duplicates · {duration(pull.duration_ms)}</span><small>{pull.metadata?.page?`Page ${pull.metadata.page} · `:""}{pull.metadata?.searchArm?.roleFamily?`${pull.metadata.searchArm.roleFamily} · `:""}{pull.metadata?.exhaustedReason?`Status: ${String(pull.metadata.exhaustedReason).replaceAll("-"," ")} · `:""}Priority {Number(pull.metadata?.priorityScore??0).toFixed(2)} · expected {Number(pull.metadata?.expectedRewardPerMinute??0).toFixed(2)} fresh strong/min</small></article>)}</section>
         <TechnicalTrace runId={active}/>
       </div>}
     </section>

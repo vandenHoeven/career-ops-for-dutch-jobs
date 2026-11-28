@@ -58,7 +58,7 @@ test("only strong matches posted within seven days earn discovery value",()=>{
     store.recordDiscoveryOutcome("run","fresh",candidate,new Date(now-6*86_400_000).toISOString(),{isNew:true,matchState:"strong"});
     store.recordDiscoveryOutcome("run","stale",candidate,new Date(now-8*86_400_000).toISOString(),{isNew:true,matchState:"strong"});
     const outcomes=store.db.prepare("SELECT job_id,reward FROM discovery_outcomes WHERE run_id='run' ORDER BY job_id").all() as any[],run=store.db.prepare("SELECT strategy_version,new_strong_count,useful_match_count,weighted_reward FROM discovery_runs WHERE id='run'").get() as any;
-    assert.deepEqual(outcomes.map(row=>[row.job_id,row.reward]),[["fresh",1],["stale",0]]);assert.deepEqual({...run},{strategy_version:3,new_strong_count:2,useful_match_count:1,weighted_reward:1});
+    assert.deepEqual(outcomes.map(row=>[row.job_id,row.reward]),[["fresh",1],["stale",0]]);assert.deepEqual({...run},{strategy_version:4,new_strong_count:2,useful_match_count:1,weighted_reward:1});
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -88,8 +88,30 @@ test("source ranking charges downstream candidate processing time",()=>{
     const insert=store.db.prepare("INSERT INTO discovery_attempts(run_id,source_id,company,started_at,duration_ms,result,retryable,jobs_fetched,netherlands_jobs,profile_matches,candidate_json) VALUES(?,?,?,?,?,'matched',0,1,1,1,?)");
     insert.run("run","fast","Fast",now,1_000,JSON.stringify({sourceId:"fast",company:"Fast"}));insert.run("run","slow","Slow",now,60_000,JSON.stringify({sourceId:"slow",company:"Slow"}));
     const ranks=store.adaptiveArmRanking([{id:"fast",label:"Fast"},{id:"slow",label:"Slow"}]),fast=ranks.find((row:any)=>row.sourceId==="fast"),slow=ranks.find((row:any)=>row.sourceId==="slow");
+    assert.ok(fast && slow);
     assert.ok(fast.expectedRewardPerMinute>slow.expectedRewardPerMinute);assert.ok(fast.workerMs<slow.workerMs);
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test("forecast and timing projections share one set of source and run inputs", t => {
+  const store = new Store(":memory:");
+  try {
+    const source = { id: "fixture", label: "Fixture" };
+    const asOf = Date.now();
+    const ranking = t.mock.method(store, "adaptiveArmRanking");
+    const prepare = t.mock.method(store.db, "prepare");
+    const result = store.adaptiveForecastPreview(20, [source], asOf);
+    assert.equal(ranking.mock.callCount(), 1);
+    const sql = prepare.mock.calls.map(call => call.arguments[0]);
+    assert.equal(sql.filter(query => query.includes("WITH eligible AS MATERIALIZED")).length, 1);
+    assert.equal(sql.filter(query => query.includes("WHERE model_version=?")).length, 1);
+    assert.equal(result.forecast.selectedForecast.durationMinutes, 20);
+    assert.equal(result.forecast.explanation.algorithm, "Negative binomial count model");
+    assert.equal(result.forecast.explanation.hoursSincePrevious, null);
+    assert.equal(result.forecast.explanation.bestValueReason, "marginal-yield");
+    assert.deepEqual(result.waitingOptions.map(row => row.hours), [0, 6, 12, 24]);
+    assert.deepEqual(result.waitingOptions.filter(row => row.recommended).map(row => row.label), ["Now"]);
+  } finally { store.close(); }
 });
 
 test("candidate scoring batches shared source history instead of repeating full rankings",()=>{
@@ -108,4 +130,25 @@ test("adaptive discovery does not repeat a JobSpy search arm inside its cooldown
   try{store.claimTimedDiscoveryRun("prior",300_000);store.recordDiscoveryPull({runId:"prior",armId:arm.id,sourceId:source.id,label:arm.label,startedAt:new Date().toISOString(),durationMs:10,cursor:0,requested:10,returned:0,eligible:0});store.db.prepare("UPDATE discovery_runs SET status='completed',finished_at=? WHERE id='prior'").run(new Date().toISOString());
     const result=await discover({store,sources:[source],durationMinutes:5,timeBudgetMs:25,context:{fetchJson:async()=>({}),fetchText:async()=>""}});assert.equal(result.processed,0);assert.equal(called,0);const trace:any=store.discoveryTrace(result.id);assert.ok(trace.items.some((event:any)=>event.event_type==='adaptive-source-exhausted'&&event.metadata?.reason==='cooling-down'));
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test("the first three targeted pulls favor different available role families", async () => {
+  const store = new Store(":memory:");
+  const families = ["ai-engineer", "ai-engineer", "decision-analytics", "data-science"];
+  const arms = families.map((roleFamily, index) => ({ id: `arm-${index}`, label: `Arm ${index}`, metadata: { roleFamily } }));
+  const searched: string[] = [];
+  const source: DiscoverySource = {
+    id: "jobspy-fixture", label: "JobSpy Fixture", license: "fixture", kind: "job-feed",
+    listArms: async () => arms,
+    discover: async () => { throw new Error("Expected a targeted pull"); },
+    discoverArm: async (_context, arm) => {
+      searched.push(String(arm.metadata?.roleFamily));
+      return { candidates: [], nextCursor: 0, arm };
+    },
+  };
+  try {
+    await discover({ store, sources: [source], durationMinutes: 5, timeBudgetMs: 1_000,
+      context: { fetchJson: async () => ({}), fetchText: async () => "" } });
+    assert.deepEqual(searched.slice(0, 3), ["ai-engineer", "decision-analytics", "data-science"]);
+  } finally { store.close(); }
 });

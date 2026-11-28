@@ -9,6 +9,7 @@ import { startDashboardApi } from "./dashboard-api.js";
 import { isProviderId, scan } from "./scanner.js";
 import { discover, validateDiscoveryMode, validateDiscoveryWorkers } from "./discovery.js";
 import { enrichJobs, enrichPendingJobs, rescoreJobs } from "./quality.js";
+import { validateDashboardHost, validateDashboardPort } from "./server-options.js";
 
 const [command = "help", ...args] = process.argv.slice(2);
 const flag = (name: string) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
@@ -21,7 +22,7 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(await scan({ provider, resume: args.includes("--resume") }), null, 2)); return;
   }
   if (command === "discover") { const mode=validateDiscoveryMode(flag("--mode"));console.log(JSON.stringify(await discover({ limit: Number(flag("--limit") ?? 100), concurrency:mode==="turbo"?8:validateDiscoveryWorkers(flag("--workers")), mode, source: flag("--source"), resume: args.includes("--resume"), retryFailures: args.includes("--retry-failures"), handleSignals: true, onProgress: message => console.error(message) }), null, 2)); return; }
-  if (command === "serve") { const port = Number(flag("--port") ?? process.env.PORT ?? 4310); startDashboardApi(port); return; }
+  if (command === "serve") { const port = validateDashboardPort(flag("--port") ?? process.env.PORT), host = validateDashboardHost(flag("--host") ?? process.env.DIEGO_HOST); startDashboardApi(port, host); return; }
   const store = new Store();
   try {
     if (command === "jobs") {
@@ -34,7 +35,7 @@ async function main(): Promise<void> {
     if (command === "employers") { console.log(JSON.stringify(store.employers({ name: flag("--name"), headquarters: flag("--headquarters"), provider: flag("--provider"), boardStatus: flag("--board-status"), limit: Number(flag("--limit") ?? 50) }), null, 2)); return; }
     if (command === "coverage") { console.log(JSON.stringify(store.coverage(), null, 2)); return; }
     if (command === "discovery-failures") { console.log(JSON.stringify(store.discoveryFailures({ retryable: args.includes("--retryable") ? true : undefined, source: flag("--source"), limit: Number(flag("--limit") ?? 100), history: args.includes("--history"), includeMissing: args.includes("--include-missing") }), null, 2)); return; }
-    if (command === "rescore") { console.log(JSON.stringify(await rescoreJobs({ store, jobId: flag("--job") }), null, 2)); return; }
+    if (command === "rescore") { console.log(JSON.stringify(await rescoreJobs({ store, jobId: flag("--job"), outdatedOnly: args.includes("--outdated-only") }), null, 2)); return; }
     if (command === "enrich") { console.log(JSON.stringify(args.includes("--pending") ? await enrichPendingJobs({store,limit:Number(flag("--limit")??100)}) : await enrichJobs({ store, jobId: flag("--job"), missing: args.includes("--missing") }), null, 2)); return; }
     if (command === "doctor") {
       const sources = await loadSources(), profile = await loadProfile();
@@ -42,7 +43,7 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ ok: true, node: process.version, databasePath, enabledSources: sources.length, providers: [...new Set(sources.map(source => resolveProvider(source).id))], roleFamilies: Object.keys(profile.roleFamilies) }, null, 2)); return;
     }
   } finally { store.close(); }
-  console.log(`Diego Career Ops\n\nCommands:\n  recall-check [--file PATH] [--live]\n  discover [--limit N] [--workers 1-8] [--mode balanced|fresh|refresh-known|turbo] [--source ID] [--resume] [--retry-failures]\n  discovery-failures [--retryable] [--source ID] [--limit N] [--include-missing] [--history]\n  scan [--provider ID] [--resume]\n  serve [--port 4310]\n  jobs [--search TEXT] [--company NAME] [--provider ID] [--role FAMILY] [--status STATUS]\n  employers [--name TEXT] [--headquarters VALUE] [--provider ID] [--board-status STATUS]\n  coverage\n  sources\n  stats\n  doctor`);
+  console.log(`Diego Career Ops\n\nCommands:\n  recall-check [--file PATH] [--live]\n  discover [--limit N] [--workers 1-8] [--mode balanced|fresh|refresh-known|turbo] [--source ID] [--resume] [--retry-failures]\n  discovery-failures [--retryable] [--source ID] [--limit N] [--include-missing] [--history]\n  scan [--provider ID] [--resume]\n  serve [--host 127.0.0.1] [--port 4310]\n  jobs [--search TEXT] [--company NAME] [--provider ID] [--role FAMILY] [--status STATUS]\n  employers [--name TEXT] [--headquarters VALUE] [--provider ID] [--board-status STATUS]\n  coverage\n  sources\n  stats\n  doctor`);
 }
 
 main().catch(error => { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; });

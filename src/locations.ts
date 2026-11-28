@@ -1,6 +1,11 @@
 import type { LocationAccessAssessment, LocationAccessCityProfile, LocationAccessTier, ProfileConfig, RawJob, WorkArrangement } from "./types.js";
 import { DUTCH_LOCALITIES } from './dutch-localities.js';
-import { normalize, phrase } from './text.js';
+import { normalize } from './text.js';
+
+const localityTerms = DUTCH_LOCALITIES.map(name => ({ name, token: normalize(name) }));
+const localityTokens = new Set(localityTerms.map(({ token }) => token));
+const foreignCountryTerms = ['Germany','Deutschland','Belgium','Belgie','Belgique','France','United Kingdom','United States','UK','USA','Spain','Portugal','Poland','Ireland','Switzerland','Austria','Sweden','Denmark','Norway','Italy','Canada','Australia','India','China','Singapore','Luxembourg']
+  .map(name => ({ name, token: normalize(name) }));
 
 export interface LocationAssessment { state: 'netherlands' | 'foreign' | 'unknown'; evidence: string[] }
 export function assessLocation(job: RawJob, profile: ProfileConfig): LocationAssessment {
@@ -18,11 +23,20 @@ export function assessLocation(job: RawJob, profile: ProfileConfig): LocationAss
   if(countries.length) return {state: countries.some(nl) ? 'netherlands' : 'foreign', evidence: countries};
   const value = job.location;
   if(/^(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY) - /.test(value)||/,(?:\s*)(?:CA|NY|NV|TX|FL|MA|MI|WA|IL)(?:\b|$)/.test(value))return {state:'foreign',evidence:[value,'US state location']};
-  const explicitNL = [...profile.countryAliases.filter(x=>!DUTCH_LOCALITIES.some(c=>normalize(c)===normalize(x))), ...profile.remoteAliases].find(x=>phrase(value,x));
-  const foreign = ['Germany','Deutschland','Belgium','Belgie','Belgique','France','United Kingdom','United States','UK','USA','Spain','Portugal','Poland','Ireland','Switzerland','Austria','Sweden','Denmark','Norway','Italy','Canada','Australia','India','China','Singapore','Luxembourg'].find(x=>phrase(value,x));
-  if(foreign && !['netherlands','nederland','nl','holland'].some(x=>phrase(value,x))) return {state:'foreign', evidence:[foreign]};
-  const local = [...DUTCH_LOCALITIES,...profile.countryAliases,...(profile.preferredLocations??[]),...(profile.locationPreferences?.anchor.aliases??[]),profile.locationPreferences?.anchor.city??'',...(profile.locationPreferences?.nearbyCities??[]),...(profile.locationPreferences?.stronglyPreferredCities??[])].find(x=>phrase(value,x));
-  if(explicitNL || local) return {state:'netherlands',evidence:[explicitNL ?? local!]};
+  const padded = ` ${normalize(value)} `;
+  const matches = (token: string) => Boolean(token) && padded.includes(` ${token} `);
+  const foreign = foreignCountryTerms.find(({ token }) => matches(token));
+  if (foreign && !['netherlands','nederland','nl','holland'].some(matches)) return { state:'foreign', evidence:[foreign.name] };
+  const explicitNL = profile.countryAliases.find(name => {
+    const token = normalize(name);
+    return !localityTokens.has(token) && matches(token);
+  }) ?? profile.remoteAliases.find(name => matches(normalize(name)));
+  if (explicitNL) return { state:'netherlands', evidence:[explicitNL] };
+  const local = localityTerms.find(({ token }) => matches(token))?.name
+    ?? [...profile.countryAliases, ...(profile.preferredLocations ?? []), ...(profile.locationPreferences?.anchor.aliases ?? []),
+      profile.locationPreferences?.anchor.city ?? '', ...(profile.locationPreferences?.nearbyCities ?? []),
+      ...(profile.locationPreferences?.stronglyPreferredCities ?? [])].find(name => matches(normalize(name)));
+  if (local) return { state:'netherlands', evidence:[local] };
   return {state:'unknown',evidence:value?[value]:[]};
 }
 

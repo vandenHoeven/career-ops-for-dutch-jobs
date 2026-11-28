@@ -61,13 +61,15 @@
       "machine learning engineer",
       "ml engineer",
       "mlops",
-      "ai engineer",
       "machine learning ontwikkelaar",
-      "ai ontwikkelaar",
-      "ai software engineer",
       "machine learning scientist",
-      "ai software ontwikkelaar",
       "machine learning onderzoeker"
+    ],
+    "ai-engineer": [
+      "ai engineer", "applied ai engineer", "ai software engineer", "ai/ml engineer", "llm engineer",
+      "generative ai engineer", "computer vision engineer", "nlp engineer", "ai researcher", "research software engineer",
+      "research engineer", "ai ontwikkelaar", "ai software ontwikkelaar", "ai onderzoeker", "ingenieur computervisie",
+      "specialist generatieve ai", "onderzoeker kunstmatige intelligentie"
     ],
     "operations-research": [
       "operations research",
@@ -97,6 +99,11 @@
       "analytics engineering",
       "business intelligence analyst",
       "business intelligence analist"
+    ],
+    "decision-analytics": [
+      "decision analyst", "forecasting analyst", "simulation engineer", "pricing analyst", "operations analyst",
+      "optimization analyst", "optimisation analyst", "demand planner", "supply chain analyst", "logistiek analist",
+      "prijsanalist", "simulatie engineer", "optimalisatie analist", "voorspellingsanalist", "operationeel analist"
     ],
     "research": [
       "research scientist",
@@ -133,8 +140,12 @@
     "model-risk"
   ],
   "acceptableRoleFamilies": [
-    "research"
+    "research", "decision-analytics"
   ],
+  "evidenceRequiredTitleTerms": {
+    "ai-engineer": ["research engineer", "research software engineer"],
+    "decision-analytics": ["pricing analyst", "prijsanalist", "operations analyst", "operationeel analist", "supply chain analyst", "logistiek analist", "demand planner"]
+  },
   "technicalEvidenceTerms": {
     "data-science": [
       "machine learning",
@@ -151,6 +162,10 @@
       "model deployment",
       "computer vision",
       "natural language processing"
+    ],
+    "ai-engineer": [
+      "python", "pytorch", "tensorflow", "model deployment", "embeddings", "fine tuning", "computer vision",
+      "natural language processing", "large language models", "machine learning", "deep learning"
     ],
     "operations-research": [
       "optimization",
@@ -174,6 +189,10 @@
       "business intelligence",
       "sql",
       "dashboard"
+    ],
+    "decision-analytics": [
+      "python", "sql", "statistics", "statistiek", "econometrics", "econometrie", "time series", "tijdreeksanalyse",
+      "optimization", "optimalisatie", "simulation", "simulatie", "mathematical programming", "predictive modelling"
     ],
     "research": [
       "data",
@@ -208,6 +227,11 @@
       "artificial intelligence",
       "kunstmatige intelligentie"
     ],
+    "ai-engineer": [
+      "applied ai", "generative ai", "generatieve ai", "large language models", "llm applications", "computer vision",
+      "computervisie", "natural language processing", "natuurlijke taalverwerking", "ai model deployment",
+      "machine learning models", "deep learning models", "kunstmatige intelligentie"
+    ],
     "operations-research": [
       "operations research",
       "mathematical optimization",
@@ -225,6 +249,10 @@
       "data analysis",
       "data analyse",
       "business intelligence"
+    ],
+    "decision-analytics": [
+      "demand forecasting", "forecasting", "time series forecasting", "vraagvoorspelling", "pricing models", "prijsmodellen",
+      "operations optimization", "operationele optimalisatie", "capacity planning", "scenario simulation", "simulatiemodellen"
     ],
     "research": [
       "applied research",
@@ -254,6 +282,7 @@
     "developer",
     "modeller",
     "modeler",
+    "planner",
     "quant",
     "analytics",
     "data",
@@ -273,6 +302,7 @@
       "machine learning",
       "artificial intelligence"
     ],
+    "ai-engineer": ["applied ai", "generative ai", "kunstmatige intelligentie", "computer vision", "research engineering"],
     "operations-research": [
       "operations research",
       "optimization"
@@ -285,6 +315,7 @@
       "analytics",
       "business intelligence"
     ],
+    "decision-analytics": ["decision analytics", "forecasting", "operations analytics", "pricing analytics", "simulatie"],
     "research": [
       "research",
       "science"

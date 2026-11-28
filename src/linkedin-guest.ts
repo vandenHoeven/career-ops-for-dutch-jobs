@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { loadProfile } from './config.js';
-import type { DiscoveryCandidate, DiscoverySource, ProfileConfig, RawJob } from './types.js';
+import { roleSearches } from './role-search.js';
+import type { DiscoveryBatch, DiscoveryCandidate, DiscoverySource, DiscoverySourceArm, FetchContext, ProfileConfig, RawJob } from './types.js';
 
 const SEARCH_URL='https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search';
 const DETAIL_URL='https://www.linkedin.com/jobs-guest/jobs/api/jobPosting';
@@ -18,7 +20,8 @@ export function parseLinkedInGuestSearch(html:string):RawJob[]{
   const title=content(block,'(?:base-search-card__title|_title)'),company=content(block,'(?:base-search-card__subtitle|_subtitle)'),location=content(block,'(?:job-search-card__location|_location)');
   const time=block.match(/<time[^>]*>([\s\S]*?)<\/time>/i)?.[0]??'';
   if(!externalId||!href||!title||!company)continue;
-  rows.push({externalId,company,title,location,postedAt:attribute(time,'datetime')||decode(time)||undefined,url:href.split('?')[0],raw:{source:SOURCE_ID,externalId}});
+  const postedAt = attribute(time, 'datetime');
+  rows.push({externalId,company,title,location,postedAt:Number.isFinite(Date.parse(postedAt))?postedAt:undefined,url:href.split('?')[0],raw:{source:SOURCE_ID,externalId}});
  }
  return rows;
 }
@@ -62,31 +65,72 @@ export function linkedInKeywordsFromProfile(profile:ProfileConfig):string{
  }
  return terms.map(term=>term.includes(' ')?`"${term}"`:term).join(' OR ');
 }
-export function createLinkedInGuestSource(options:LinkedInGuestOptions):DiscoverySource{
- const location=options.location??'Netherlands',maxPerCall=Math.max(1,Math.min(options.maxPerCall??50,50));let profileKeywords:string|undefined,firstPull=true;
- return {id:SOURCE_ID,label:'LinkedIn Guest (EXPERIMENTAL)',license:'Unofficial guest HTML; live collection requires LinkedIn permission',kind:'job-feed',experimental:true,async discover(context,cursor,limit){
-  if(!options.allowLiveCollection)throw new Error('LinkedIn Guest live collection is disabled; confirm permission before enabling it');
-  const keywords=options.keywords??(profileKeywords??=linkedInKeywordsFromProfile(await loadProfile()));if(!keywords)throw new Error('CareerOps profile has no role-family search terms');
-  const wanted=Math.max(1,Math.min(limit,maxPerCall)),jobs=new Map<string,RawJob>();
-  const collect=async(start:number,count:number)=>{let offset=start;
-   while(jobs.size<wanted&&count>0&&offset<1000){
-   const url=new URL(SEARCH_URL);url.searchParams.set('keywords',keywords);url.searchParams.set('location',location);url.searchParams.set('start',String(offset));
-   const cards=parseLinkedInGuestSearch(await context.fetchText(url.toString()));if(!cards.length)break;
-   const selected=cards.slice(0,Math.min(count,wanted-jobs.size));
-   for(const card of selected){
-    let detail:{description?:string;criteria:Record<string,string>}={criteria:{}};
-    try{detail=parseLinkedInGuestDetail(await context.fetchText(`${DETAIL_URL}/${card.externalId}`));}catch(error){detail={criteria:{detailError:error instanceof Error?error.message:String(error)}};}
-    jobs.set(card.externalId??card.url,{...card,description:detail.description,raw:{...(card.raw as object),criteria:detail.criteria}});
-   }
-   offset+=selected.length;count-=selected.length;if(cards.length<10||!selected.length)break;
-   }return offset;
+export function fetchLinkedInGuestDetail(context: FetchContext, externalId: string) {
+  if (!/^\d+$/.test(externalId)) throw new Error("Invalid LinkedIn posting ID");
+  return context.fetchText(`${DETAIL_URL}/${externalId}`).then(parseLinkedInGuestDetail);
+}
+
+export function createLinkedInGuestSource(options: LinkedInGuestOptions): DiscoverySource {
+  const location = options.location ?? "Netherlands";
+  const maxPerCall = Math.max(1, Math.min(options.maxPerCall ?? 50, 50));
+  let firstPull = true;
+  let profile: ProfileConfig | undefined;
+  let searchArms: DiscoverySourceArm[] | undefined;
+  const listArms = async () => {
+    if (searchArms) return searchArms;
+    const searches = options.keywords === undefined
+      ? roleSearches(profile ??= await loadProfile())
+      : [{ query: options.keywords, roleFamily: undefined }];
+    searchArms = searches.filter(search => search.query.trim()).map(search => {
+      const key = createHash("sha256").update(JSON.stringify([search.query, location])).digest("hex").slice(0, 16);
+      return { id: `linkedin-guest:${key}`, label: `LinkedIn · ${search.query}`, metadata: { ...search, location } };
+    });
+    if (!searchArms.length) throw new Error("CareerOps profile has no role-family search terms");
+    return searchArms;
   };
-  // Every run starts at the newest page. Later pulls continue from the
-  // returned offset, so a freshness sample does not exhaust the source.
-  let continuation=firstPull?0:Math.max(0,cursor);firstPull=false;
-  continuation=await collect(continuation,wanted);
-  return {candidates:[...jobs.values()].map(candidate),nextCursor:continuation};
- }};
+
+  async function collect(context: FetchContext, query: string, cursor: number, limit: number, arm?: DiscoverySourceArm): Promise<DiscoveryBatch> {
+    if (!options.allowLiveCollection) throw new Error("LinkedIn Guest live collection is disabled; confirm permission before enabling it");
+    const wanted = Math.max(1, Math.min(limit, maxPerCall));
+    const pageBudget = Math.ceil(wanted / 10);
+    const jobs = new Map<string, RawJob>();
+    let nextCursor = Math.max(0, cursor);
+    let exhausted = false;
+    for (let page = 0; page < pageBudget && jobs.size < wanted && nextCursor < 1000; page++) {
+      const url = new URL(SEARCH_URL);
+      url.searchParams.set("keywords", query);
+      url.searchParams.set("location", location);
+      url.searchParams.set("start", String(nextCursor));
+      const cards = parseLinkedInGuestSearch(await context.fetchText(url.toString()));
+      const selected = cards.slice(0, wanted - jobs.size);
+      for (const job of selected) jobs.set(job.externalId ?? job.url, job);
+      nextCursor += selected.length;
+      if (!selected.length || (cards.length < 10 && selected.length === cards.length)) {
+        exhausted = true;
+        break;
+      }
+    }
+    const candidates = [...jobs.values()].map(job => ({ ...candidate(job), searchArmId: arm?.id, searchArmLabel: arm?.label }));
+    return {
+      candidates, nextCursor, arm,
+      exhaustedReason: exhausted || nextCursor >= 1000 ? (candidates.length ? "end-of-results" : "no-results") : undefined,
+    };
+  }
+
+  return {
+    id: SOURCE_ID, label: "LinkedIn Guest (EXPERIMENTAL)", license: "Unofficial guest HTML; live collection requires LinkedIn permission",
+    kind: "job-feed", experimental: true, listArms,
+    discoverArm(context, arm, limit, cursor = 0) {
+      return collect(context, String(arm.metadata?.query ?? ""), cursor, limit, arm);
+    },
+    async discover(context, cursor, limit) {
+      const query = options.keywords ?? linkedInKeywordsFromProfile(profile ??= await loadProfile());
+      if (!query.trim()) throw new Error("CareerOps profile has no role-family search terms");
+      const start = firstPull ? 0 : cursor;
+      firstPull = false;
+      return collect(context, query, start, limit);
+    },
+  };
 }
 
 export function linkedInGuestEnabled():boolean{return process.env.DIEGO_ENABLE_LINKEDIN_GUEST==='true'&&process.env.DIEGO_LINKEDIN_GUEST_PERMISSION_CONFIRMED==='true';}

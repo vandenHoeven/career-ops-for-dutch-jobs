@@ -45,6 +45,11 @@ test('default hybrid plan derives role-family queries and current preferred citi
   assert.ok(queries.some(query => query.includes('machine learning engineer')));
   assert.ok(queries.some(query => query.includes('data analyst')));
   assert.deepEqual(cities, ['den bosch', 'utrecht', 'eindhoven']);
+  const source = createJobSpySource({ site: 'indeed', queries: ['custom role'], preferredCities: [], includeProfileQueries: true });
+  const arms = await source.listArms!();
+  assert.ok(arms.some(arm => arm.metadata?.query === 'custom role'));
+  assert.ok(arms.some(arm => arm.metadata?.roleFamily === 'ai-engineer' && String(arm.metadata.query).includes('llm engineer')));
+  assert.ok(arms.some(arm => arm.metadata?.roleFamily === 'decision-analytics' && String(arm.metadata.query).includes('voorspellingsanalist')));
 });
 
 test('subprocess bridge reports CLI failure, malformed JSONL and timeout', async () => {

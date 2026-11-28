@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
 import App,{countdownSeconds} from "./AppV2";
+import { buildAdaptiveForecast, rankAdaptiveArms } from "../../src/adaptive-discovery.js";
 
 const forecastRows=[5,10,20,30].map((durationMinutes,index)=>({durationMinutes,expectedFreshStrongMatches:index+1,likelyRange:{lower:index,upper:index+3,level:.8},probabilityAtLeastOne:50+index*10,probabilityAtLeastFive:10+index*25,expectedPerMinute:.3,marginalMatches:1,marginalPerMinute:.2,bestValue:durationMinutes===20}));
 const preview={durationMinutes:10,durations:[5,10,20,30],deadlinePolicy:"Stop launching at the selected time; drain active work for up to 30 seconds.",objective:{weights:{"0-7":1,"8-30":0,"31-60":0,unknown:0}},forecast:{target:"new-strong-posted-within-7-days",strategyVersion:3,durations:forecastRows,selectedForecast:forecastRows[1],confidence:"early estimate",trainingRuns:8,warnings:["Evidence is still sparse."],reasons:["Last optimized run ended 6 hours ago."],arms:[{armId:"feed:linkedin-guest:embedded",label:"LinkedIn Guest",reason:"Strong recent-match efficiency",evidence:"limited",expectedRewardPerMinute:1.25}]},waitingOptions:[{hours:0,label:"Now",bestDurationMinutes:20,expectedFreshStrongMatches:3,probabilityAtLeastFive:60},{hours:6,label:"In 6 hours",bestDurationMinutes:20,expectedFreshStrongMatches:4,probabilityAtLeastFive:70}],sources:[]};
@@ -28,9 +29,90 @@ describe("dashboard routes",()=>{
     expect(node.textContent).toContain("Choose processing time");expect(node.textContent).toContain("5 minutes");expect(node.textContent).toContain("30 minutes");expect(node.textContent).toContain("fresh strong");expect(node.textContent).toContain("Best value");expect(node.textContent).toContain("LinkedIn Guest");expect(node.textContent).toContain("1.25 fresh strong/min");expect(node.textContent).not.toContain("Candidate budget");await act(async()=>root.unmount());
   });
 
+  it("switches durations and opens the algorithm dialog without making another request", async () => {
+    const asOf = Date.parse("2026-11-28T13:00:00Z");
+    const example = buildAdaptiveForecast(10, {
+      arms: rankAdaptiveArms([{ armId: "source:linkedin-guest", sourceId: "linkedin-guest", label: "LinkedIn Guest", pulls: 8, failures: 1, duplicates: 2, workerMs: 120_000, reward: 3 }], asOf),
+      runs: [], calibration: { label: "early", samples: 0, coverage80: null },
+    }, asOf);
+    const explained = { ...preview, generatedAt: new Date(asOf).toISOString(), forecast: { ...example, durations: forecastRows.map(row => ({ ...row, effectiveMinutes: row.durationMinutes / 2 })) } };
+    const requests = vi.fn((input: unknown) => response(String(input).includes("/plan") ? explained : { items: [] }));
+    vi.stubGlobal("fetch", requests);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.body.appendChild(document.createElement("div")), root = createRoot(node);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/discovery"]}><App /></MemoryRouter>));
+      const radio = node.querySelectorAll<HTMLInputElement>('input[name="duration"]')[2];
+      await act(async () => radio.click());
+      expect(node.querySelector('.adaptive-forecast article strong')?.textContent).toBe("~3");
+      const dialog = node.querySelector("dialog")!;
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event("close")); };
+      const trigger = node.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!;
+      await act(async () => trigger.click());
+      expect(dialog.open).toBe(true);
+      expect(dialog.textContent).toContain("20 minutes · 3 expected fresh strong matches");
+      expect(dialog.textContent).toContain("Negative binomial count model");
+      expect(dialog.textContent).toContain("8 pulls");
+      expect(document.activeElement?.textContent).toBe("Close");
+      await act(async () => { dialog.dispatchEvent(new Event("cancel", { cancelable: true })); });
+      expect(dialog.open).toBe(false);
+      expect(document.activeElement).toBe(trigger);
+      expect(requests.mock.calls.filter(([input]) => String(input).includes("/plan"))).toHaveLength(1);
+      expect(requests.mock.calls.some(([input]) => String(input).endsWith("/runs/none"))).toBe(false);
+    } finally { await act(async () => root.unmount()); node.remove(); }
+  });
+
+  it("offers retry after eight seconds without disabling discovery", async () => {
+    vi.useFakeTimers();
+    let plans = 0, firstSignal: AbortSignal | null | undefined;
+    vi.stubGlobal("fetch", vi.fn((input: unknown, options?: RequestInit) => {
+      if (!String(input).includes("/plan")) return response({ items: [] });
+      if (++plans === 1) { firstSignal = options?.signal; return new Promise(() => {}); }
+      return response(preview);
+    }));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.createElement("div"), root = createRoot(node);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/discovery"]}><App /></MemoryRouter>));
+      expect(node.textContent).toContain("Loading forecast");
+      expect(Array.from(node.querySelectorAll("button")).find(button => button.textContent?.includes("Start 10-minute"))?.disabled).toBe(false);
+      await act(async () => vi.advanceTimersByTimeAsync(8_000));
+      expect(firstSignal?.aborted).toBe(true);
+      expect(node.textContent).toContain("The forecast request timed out.");
+      expect(node.textContent).not.toContain("Loading forecast");
+      const retry = Array.from(node.querySelectorAll("button")).find(button => button.textContent === "Retry")!;
+      await act(async () => retry.click());
+      expect(plans).toBe(2);
+      expect(node.textContent).toContain("~2 fresh strong");
+    } finally { await act(async () => root.unmount()); vi.useRealTimers(); }
+  });
+
+  it("refreshes the forecast when a run finishes and retains the previous estimate if refresh fails", async () => {
+    vi.useFakeTimers();
+    let checks = 0, plans = 0;
+    const active = { id: "finishing", status: "running", adaptive: { remainingSeconds: 60 } };
+    vi.stubGlobal("fetch", vi.fn((input: unknown) => {
+      const url = String(input);
+      if (url.includes("/status")) return response(++checks === 1 ? { active: true, run: active } : { active: false, run: null });
+      if (url.includes("/plan")) return ++plans === 1 ? response(preview) : response({ error: "Evidence unavailable" }, 500);
+      return response({ items: [] });
+    }));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.createElement("div"), root = createRoot(node);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/discovery"]}><App /></MemoryRouter>));
+      expect(plans).toBe(1);
+      await act(async () => vi.advanceTimersByTimeAsync(2_000));
+      expect(plans).toBe(2);
+      expect(node.textContent).toContain("Evidence unavailable Showing the last forecast.");
+      expect(node.textContent).toContain("~2 fresh strong");
+    } finally { await act(async () => root.unmount()); vi.useRealTimers(); }
+  });
+
   it("starts discovery with duration only and renders the live scheduler",async()=>{
     let startBody:any,started=false;const running={id:"run-1",status:"running",phase:"processing",phase_message:"Adaptive processing",processed_count:6,useful_match_count:2,recent_7_count:1,recent_30_count:1,recent_60_count:0,unknown_date_count:1,weighted_reward:1.4,adaptive:{durationMinutes:10,remainingSeconds:420,currentConcurrency:6,deadlineAt:"2026-11-13T12:00:00.000Z",pulls:[{started_at:"2026-11-13",label:"Indeed",returned:10,eligible:4,duration_ms:500}]},active_tasks:[]};
-    vi.stubGlobal("fetch",vi.fn((input:any,init?:RequestInit)=>{const url=String(input);if(url.endsWith("/api/v1/discovery")&&init?.method==="POST"){startBody=JSON.parse(String(init.body));started=true;return response({id:"run-1",status:"starting"},202)}const value=url.includes("/runs/run-1/trace")?{items:[],nextAfter:0,droppedCount:0}:url.includes("/runs/run-1")?running:url.includes("/plan")?preview:url.includes("/status")?{active:started,run:started?running:null}:url.includes("/enrichment/queue")?{summary:{eligibleNow:0,coolingDown:0},runnerStatus:{state:"idle"}}:{items:[]};return response(value)}));
+    vi.stubGlobal("fetch",vi.fn((input:any,init?:RequestInit)=>{const url=String(input);if(url.includes("/plan"))return new Promise(()=>{});if(url.endsWith("/api/v1/discovery")&&init?.method==="POST"){startBody=JSON.parse(String(init.body));started=true;return response({id:"run-1",status:"starting"},202)}const value=url.includes("/runs/run-1/trace")?{items:[],nextAfter:0,droppedCount:0}:url.includes("/runs/run-1")?running:url.includes("/status")?{active:started,run:started?running:null}:url.includes("/enrichment/queue")?{summary:{eligibleNow:0,coolingDown:0},runnerStatus:{state:"idle"}}:{items:[]};return response(value)}));
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);const node=document.createElement("div"),root=createRoot(node);await act(async()=>{root.render(<MemoryRouter initialEntries={["/discovery"]}><App/></MemoryRouter>);await new Promise(resolve=>setTimeout(resolve,20))});const button=Array.from(node.querySelectorAll("button")).find(item=>item.textContent?.includes("Start 10-minute"))!;await act(async()=>{button.click();await new Promise(resolve=>setTimeout(resolve,20))});
     expect(startBody).toEqual({durationMinutes:10});expect(node.textContent).toContain("Adaptive processing");expect(node.textContent).toContain("6 adaptive workers");expect(node.textContent).toContain("2 fresh strong matches ≤7 days");expect(node.textContent).toContain("Recent scheduler decisions");expect(node.textContent).toContain("Indeed");await act(async()=>root.unmount());
   });
@@ -77,5 +159,52 @@ describe("dashboard routes",()=>{
     expect(node.querySelector('[data-stage="interview"]')?.textContent).toContain("First interview");expect(node.querySelector('[data-stage="second_interview"]')?.textContent).toContain("Second interview");expect(node.querySelector('[data-stage="offer"]')?.textContent).toContain("Hired");
     const rejected=node.querySelector<HTMLElement>('[data-stage="rejected"]')!,collapse=node.querySelector<HTMLButtonElement>('button[aria-label="Collapse Rejected"]')!;await act(async()=>{collapse.click();await new Promise(resolve=>setTimeout(resolve,0))});expect(rejected.classList.contains("collapsed")).toBe(true);expect(JSON.parse(localStorage.getItem("application-closed-columns")??"{}").rejected).toBe(true);
     await act(async()=>root.unmount());
+  });
+
+  it("shows the latest stage date after board moves and keeps reminders in the table", async () => {
+    let item = { job_id: "a", title: "Researcher", company: "Acme", stage: "applied", document_count: 0,
+      stage_changed_at: "2026-11-21T12:00:00Z", applied_at: "2026-11-21T12:00:00Z", next_follow_up_at: "2026-11-29T12:00:00Z" };
+    const legacy = { ...item, job_id: "b", title: "Analyst", stage: "saved", stage_changed_at: null };
+    const moves: string[] = [];
+    const transitionDates = ["2026-11-24T12:00:00Z", "2026-11-27T12:00:00Z"];
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/applications")) return response({ items: [item, legacy] });
+      if (url.endsWith("/api/v1/jobs/a/application") && init?.method === "PATCH") {
+        const { stage } = JSON.parse(String(init.body));
+        item = { ...item, stage, stage_changed_at: transitionDates[moves.length] };
+        moves.push(stage);
+      }
+      return response({ items: [] });
+    }));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.createElement("div"), root = createRoot(node);
+    const card = (stage: string) => node.querySelector(`[data-stage="${stage}"] .application-card`)!;
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/applications"]}><App /></MemoryRouter>));
+      expect(card("applied").textContent).toContain("Moved to Applied");
+      expect(card("applied").textContent).not.toContain("Follow-up");
+      expect(card("saved").textContent).toContain("Stage date unavailable");
+
+      let dragged = "";
+      const dataTransfer = { setData: (_type: string, id: string) => { dragged = id; }, getData: () => dragged };
+      const drag = (type: string) => Object.assign(new Event(type, { bubbles: true, cancelable: true }), { dataTransfer });
+      await act(async () => {
+        card("applied").dispatchEvent(drag("dragstart"));
+        node.querySelector('[data-stage="screening"]')!.dispatchEvent(drag("drop"));
+      });
+      expect(card("screening").querySelector("time")?.dateTime).toBe(transitionDates[0]);
+
+      const select = card("screening").querySelector("select")!;
+      await act(async () => { select.value = "interview"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      expect(moves).toEqual(["screening", "interview"]);
+      expect(card("interview").textContent).toContain("Moved to First interview");
+      expect(card("interview").querySelector("time")?.dateTime).toBe(transitionDates[1]);
+
+      const table = Array.from(node.querySelectorAll("button")).find(button => button.textContent === "Table")!;
+      await act(async () => table.click());
+      expect(node.querySelector(".application-table")?.textContent).toContain("Follow-up");
+      expect(node.querySelector(".application-table")?.textContent).toContain("29 Nov");
+    } finally { await act(async () => root.unmount()); }
   });
 });

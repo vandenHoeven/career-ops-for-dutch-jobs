@@ -209,8 +209,29 @@ test("Workday and Ashby retain one active collection per destination host",async
   }
 });
 
-test("stale running discoveries are recovered as interrupted", () => {
-  const dir = mkdtempSync(join(tmpdir(), "diego-stale-")); const store = new Store(join(dir, "test.sqlite"));
-  try { store.startDiscoveryRun("stale", undefined, 10); assert.equal(store.recoverStaleDiscoveryRuns(-1), 1); assert.equal((store.db.prepare("SELECT status FROM discovery_runs WHERE id='stale'").get() as any).status, "interrupted"); }
-  finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+test("stale discovery recovery rolls back if task cleanup fails and leaves fresh runs active", () => {
+  const dir = mkdtempSync(join(tmpdir(), "diego-stale-"));
+  const store = new Store(join(dir, "test.sqlite"));
+  const status = store.db.prepare("SELECT status FROM discovery_runs WHERE id=?");
+  try {
+    store.startDiscoveryRun("stale", undefined, 10);
+    store.startDiscoveryRun("fresh", undefined, 10);
+    store.startDiscoveryTask("stale", "candidate", "worker", { sourceId: "fixture", company: "Example" });
+    store.db.exec(`
+      UPDATE discovery_runs SET heartbeat_at='2000-01-01T00:00:00.000Z' WHERE id='stale';
+      CREATE TRIGGER fail_task_cleanup BEFORE DELETE ON discovery_run_tasks
+        BEGIN SELECT RAISE(ABORT, 'Task cleanup failed'); END;
+    `);
+
+    assert.throws(() => store.recoverStaleDiscoveryRuns(), /Task cleanup failed/);
+    assert.equal(status.get("stale")?.status, "running");
+
+    store.db.exec("DROP TRIGGER fail_task_cleanup");
+    assert.equal(store.recoverStaleDiscoveryRuns(), 1);
+    assert.equal(status.get("stale")?.status, "interrupted");
+    assert.equal(status.get("fresh")?.status, "running");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

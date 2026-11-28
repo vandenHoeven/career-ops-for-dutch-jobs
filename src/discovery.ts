@@ -19,9 +19,10 @@ import {
 import { BENCHMARK_EMPLOYERS } from "./benchmark.js";
 import { createHttpContext, HttpError } from "./http.js";
 import { resolveProvider } from "./providers.js";
-import { JOBSPY_SITES, JOBSPY_VERSION, jobSpyPreferredCitiesFromProfile, jobSpyQueriesFromProfile, jobSpyQueryFromProfile } from "./jobspy.js";
+import { JOBSPY_SITES, JOBSPY_VERSION, configuredJobSpyCityQuery, configuredJobSpyQueries, jobSpyPreferredCitiesFromProfile } from "./jobspy.js";
 import { linkedInKeywordsFromProfile } from "./linkedin-guest.js";
-import { discoveryArmId, validateDiscoveryDuration, type DiscoveryDurationMinutes } from "./adaptive-discovery.js";
+import { roleSearches } from "./role-search.js";
+import { ADAPTIVE_SEARCH_COOLDOWN_MS, ADAPTIVE_TARGETED_PULLS, discoveryArmId, validateDiscoveryDuration, type AdaptiveRank, type DiscoveryDurationMinutes } from "./adaptive-discovery.js";
 import type {
   DiscoveryAttempt,
   DiscoveryAttemptResult,
@@ -279,6 +280,10 @@ function candidateId(candidate: DiscoveryCandidate): string {
     ].join("|"),
   );
 }
+
+const minimumTargetedPulls = (sourceId: string) => sourceId === "linkedin-guest" || sourceId.startsWith("jobspy-") ? ADAPTIVE_TARGETED_PULLS : 0;
+const searchFamily = (arm: DiscoverySourceArm) => String(arm.metadata?.roleFamily ?? arm.id);
+type ArmProgress = { cursor: number; pulls: number; done: boolean };
 function destinationHost(candidate: DiscoveryCandidate): string {
   if (candidate.provider === "greenhouse") return "boards-api.greenhouse.io";
   if (candidate.provider === "lever")
@@ -304,11 +309,20 @@ function hostLimit(candidate: DiscoveryCandidate): number {
     ? 1
     : 2;
 }
+const knownNetherlandsSource = { id: 'known-netherlands', label: 'Known Netherlands boards and pending collection' };
+
+function withKnownNetherlandsSource<T extends { id: string }>(sources: T[], known: T): T[] {
+  return [...sources.filter(source => source.id === 'benchmark-employers'), known, ...sources.filter(source => source.id !== 'benchmark-employers')];
+}
+
 export function prioritySources(store:Store,sources:DiscoverySource[]):DiscoverySource[]{
- const rows=store.db.prepare(`SELECT eb.board_url,e.canonical_name company,eb.provider,eb.api_url FROM employer_boards eb JOIN employers e ON e.id=eb.employer_id WHERE EXISTS(SELECT 1 FROM vacancy_observations v WHERE v.employer_id=e.id) ORDER BY COALESCE(eb.last_checked_at,'') ASC`).all() as any[];
+ const rows=store.db.prepare(`WITH observed AS MATERIALIZED (SELECT DISTINCT employer_id FROM vacancy_observations)
+   SELECT eb.board_url,e.canonical_name company,eb.provider,eb.api_url FROM employer_boards eb
+   JOIN employers e ON e.id=eb.employer_id JOIN observed ON observed.employer_id=eb.employer_id
+   ORDER BY COALESCE(eb.last_checked_at,'') ASC`).all() as any[];
  const partials=store.db.prepare("SELECT candidate_json FROM collection_checkpoints WHERE state!='complete' AND cursor IS NOT NULL AND candidate_json IS NOT NULL ORDER BY last_checked_at").all() as any[];
  const candidates:DiscoveryCandidate[]=[...partials.map(r=>JSON.parse(r.candidate_json)),...rows.map(r=>({sourceId:'known-netherlands',company:r.company,boardUrl:r.board_url,provider:r.provider??'browser',apiUrl:r.api_url??undefined}))];
- return [...sources.filter(s=>s.id==='benchmark-employers'),{id:'known-netherlands',label:'Known Netherlands boards and pending collection',license:'Public employer sources',kind:'board-directory' as const,discover:async(_ctx:FetchContext,cursor:number,limit:number)=>({candidates:candidates.slice(cursor,cursor+limit),nextCursor:cursor+limit,total:candidates.length})},...sources.filter(s=>s.id!=='benchmark-employers')];
+ return withKnownNetherlandsSource(sources,{...knownNetherlandsSource,license:'Public employer sources',kind:'board-directory',discover:async(_ctx:FetchContext,cursor:number,limit:number)=>({candidates:candidates.slice(cursor,cursor+limit),nextCursor:cursor+limit,total:candidates.length})});
 }
 function refreshKnownSources(store:Store):DiscoverySource[]{
  const rows=store.db.prepare(`SELECT eb.board_url,e.canonical_name company,eb.provider,eb.api_url FROM employer_boards eb JOIN employers e ON e.id=eb.employer_id WHERE eb.board_url IS NOT NULL ORDER BY COALESCE(eb.last_checked_at,'') ASC,e.canonical_name`).all() as any[];
@@ -393,15 +407,24 @@ export async function discoveryPlanForUi(store:Store,limit:number,mode:Discovery
  if(!linkedinEnabled)plan.sources.push({id:'linkedin-guest',label:'LinkedIn Guest (EXPERIMENTAL)',kind:'job-feed',category:'linkedin',planned:0,enabled:false,status:process.env.DIEGO_ENABLE_LINKEDIN_GUEST==='true'?'unauthorized':'disabled'});
  const requested=(process.env.DIEGO_JOBSPY_SITES??'').split(',').map(value=>value.trim()).filter(Boolean);
  for(const site of requested.filter(site=>(JOBSPY_SITES as readonly string[]).includes(site))){const id=`jobspy-${site}`;if(!sources.some(source=>source.id===id))plan.sources.push({id,label:`JobSpy ${site}`,kind:'job-feed',category:'jobspy',planned:0,enabled:false,status:process.env.DIEGO_ENABLE_JOBSPY==='true'?'unauthorized':'disabled'});}
- const terms=linkedInKeywordsFromProfile(profile).split(/\s+OR\s+/).map(value=>value.replace(/^"|"$/g,''));
- const explicitQueries=process.env.DIEGO_JOBSPY_QUERIES?.split(';').map(value=>value.trim()).filter(Boolean),explicitQuery=process.env.DIEGO_JOBSPY_QUERY?.trim();
- plan.scope={linkedin:{location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION??'Netherlands',terms,strategy:'Start with 25 newest results, then paginate continuously.'},jobspy:{platforms:sources.filter(source=>source.id.startsWith('jobspy-')).map(source=>source.id.slice(7)),location:process.env.DIEGO_JOBSPY_LOCATION??'Netherlands',preferredCities:(process.env.DIEGO_JOBSPY_PREFERRED_CITIES?.split(';').map(value=>value.trim()).filter(Boolean)??jobSpyPreferredCitiesFromProfile(profile)),queries:explicitQueries?.length?explicitQueries:explicitQuery?[explicitQuery]:jobSpyQueriesFromProfile(profile),broadQuery:explicitQuery??jobSpyQueryFromProfile(profile),hoursOld:Number(process.env.DIEGO_JOBSPY_HOURS_OLD)||168,version:JOBSPY_VERSION}};
+ const terms=(process.env.DIEGO_LINKEDIN_GUEST_KEYWORDS??linkedInKeywordsFromProfile(profile)).split(/\s+OR\s+/).map(value=>value.replace(/^"|"$/g,''));
+ plan.scope={linkedin:{location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION??'Netherlands',terms,strategy:'Start with the newest results and continue from the returned offset.'},jobspy:{platforms:sources.filter(source=>source.id.startsWith('jobspy-')).map(source=>source.id.slice(7)),location:process.env.DIEGO_JOBSPY_LOCATION??'Netherlands',preferredCities:(process.env.DIEGO_JOBSPY_PREFERRED_CITIES?.split(';').map(value=>value.trim()).filter(Boolean)??jobSpyPreferredCitiesFromProfile(profile)),queries:configuredJobSpyQueries(profile),broadQuery:configuredJobSpyCityQuery(profile),hoursOld:Number(process.env.DIEGO_JOBSPY_HOURS_OLD)||168,version:JOBSPY_VERSION}};
  return plan;
 }
-export async function adaptiveDiscoveryPreview(store:Store,durationMinutes:unknown){
- const duration=validateDiscoveryDuration(durationMinutes),sources=prioritySources(store,getDiscoverySources()),sourceRows=sources.map(source=>({id:source.id,label:source.label})),forecast=store.adaptiveForecast(duration,sourceRows),waitingOptions=store.adaptiveWaitingForecast(sourceRows),profile=await loadProfile();
- store.saveAdaptiveForecastPreview(duration,forecast);
- return {durationMinutes:duration,durations:[5,10,20,30],deadlinePolicy:"Stop launching at the selected time; drain active work for up to 30 seconds.",objective:{label:"New strong Netherlands matches posted within the last 7 days",weights:{"0-7":1,"8-30":0,"31-60":0,older:0,unknown:0}},forecast,waitingOptions,sources:forecast.arms.map((arm:any)=>({...arm,status:"enabled"})),scope:{linkedin:{location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION??"Netherlands",terms:linkedInKeywordsFromProfile(profile).split(/\s+OR\s+/).map(value=>value.replace(/^"|"$/g,""))},jobspy:{platforms:sources.filter(source=>source.id.startsWith("jobspy-")).map(source=>source.id.slice(7)),location:process.env.DIEGO_JOBSPY_LOCATION??"Netherlands",queries:jobSpyQueriesFromProfile(profile)}}};
+function adaptiveSourceRows() {
+  return withKnownNetherlandsSource(getDiscoverySources().map(({ id, label }) => ({ id, label })), knownNetherlandsSource);
+}
+
+export function adaptiveDiscoveryRunForecast(store: Store, duration: DiscoveryDurationMinutes) {
+  return store.adaptiveForecast(duration, adaptiveSourceRows());
+}
+
+export async function adaptiveDiscoveryPreview(store: Store, durationMinutes: unknown, asOf = Date.now()) {
+ const duration=validateDiscoveryDuration(durationMinutes),sourceRows=adaptiveSourceRows(),profile=await loadProfile();
+ const { forecast, waitingOptions } = store.adaptiveForecastPreview(duration, sourceRows, asOf);
+ const linkedinOverride=process.env.DIEGO_LINKEDIN_GUEST_KEYWORDS;
+ const linkedinQueries=linkedinOverride===undefined?roleSearches(profile).map(search=>search.query):[linkedinOverride];
+ return {generatedAt:new Date(asOf).toISOString(),durationMinutes:duration,durations:[5,10,20,30],deadlinePolicy:"Stop launching at the selected time; drain active work for up to 30 seconds.",objective:{label:"New strong Netherlands matches posted within the last 7 days",weights:{"0-7":1,"8-30":0,"31-60":0,older:0,unknown:0}},forecast,waitingOptions,sources:forecast.arms.map(arm=>({...arm,status:"enabled"})),scope:{linkedin:{location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION??"Netherlands",terms:linkedinQueries},jobspy:{platforms:sourceRows.filter(source=>source.id.startsWith("jobspy-")).map(source=>source.id.slice(7)),location:process.env.DIEGO_JOBSPY_LOCATION??"Netherlands",queries:configuredJobSpyQueries(profile)}}};
 }
 function curveBudgets(limit:number):number[]{
  const maximum=Math.max(1000,limit),rawStep=maximum/20,power=10**Math.floor(Math.log10(rawStep)),scaled=rawStep/power,nice=scaled<=1?1:scaled<=2?2:scaled<=2.5?2.5:scaled<=5?5:10,step=Math.max(1,Math.round(nice*power)),values=new Set<number>([1,limit,maximum]);
@@ -548,7 +571,10 @@ export async function discover(
       .run(new Date().toISOString(), id);
   }, 5000);
   const deadlineAt=adaptive?started+timeBudgetMs:Number.POSITIVE_INFINITY,drainDeadlineAt=adaptive?deadlineAt+30_000:Number.POSITIVE_INFINITY;
-  const adaptiveCursors=new Map(configuredSources.map(source=>[source.id,source.id==='known-netherlands'?0:store.discoveryCursor(source.id)])),adaptivePullCounts=new Map<string,number>(),adaptiveExhausted=new Set<string>(),adaptiveArmsBySource=new Map<string,DiscoverySourceArm[]>(),adaptivePulledArms=new Set<string>();
+  const adaptiveCursors = new Map(configuredSources.map(source => [source.id, source.id === "known-netherlands" ? 0 : store.discoveryCursor(source.id)]));
+  const adaptivePullCounts = new Map<string, number>(), adaptiveExhausted = new Set<string>();
+  const adaptiveArmsBySource = new Map<string, DiscoverySourceArm[]>(), adaptiveArmProgress = new Map<string, ArmProgress>();
+  const adaptiveSearchedFamilies = new Map<string, Set<string>>();
   try {
     if (!prior) {
       const retries = options.retryFailures
@@ -609,31 +635,138 @@ export async function discover(
     const employerIds = new Set<string>(),
       circuit = new Map<string, number>(),providerCircuit=new Map<string,number>(),reportedProviderCircuits=new Set<string>();
     counts.errors += sourceErrors;
-    const pullAdaptive=async():Promise<Array<{ordinal:number;candidateId:string;candidate:DiscoveryCandidate}>>=>{
-      if(!adaptive||Date.now()>=deadlineAt||adaptiveExhausted.size>=configuredSources.length)return [];
-      const ranking=store.adaptiveArmRanking(configuredSources.map(source=>({id:source.id,label:source.label}))),rankBySource=new Map(ranking.map((row:any)=>[row.sourceId,row])),armChoice=new Map<string,{arm:DiscoverySourceArm;rank:any}>(),now=Date.now();
-      for(const source of configuredSources){if(adaptiveExhausted.has(source.id))continue;const arms=adaptiveArmsBySource.get(source.id);if(!arms?.length)continue;const ranked=store.adaptiveSearchArmRanking(source.id,arms),available=ranked.filter((row:any)=>!adaptivePulledArms.has(row.armId)&&(!row.lastAt||now-Date.parse(row.lastAt)>=30*60_000));if(available[0]){const arm=arms.find(value=>value.id===available[0].armId);if(arm)armChoice.set(source.id,{arm,rank:available[0]});}else{adaptiveExhausted.add(source.id);const cooling=ranked.some((row:any)=>!adaptivePulledArms.has(row.armId)&&row.lastAt&&now-Date.parse(row.lastAt)<30*60_000);store.recordDiscoveryEvent(id,{phase:"querying-sources",type:"adaptive-source-exhausted",sourceId:source.id,message:cooling?`${source.label}: all remaining searches are cooling down`:`${source.label}: all search arms were queried`,metadata:{reason:cooling?'cooling-down':'all-arms-queried',armCount:arms.length}});}}
-      const source=[...configuredSources].filter(row=>!adaptiveExhausted.has(row.id)).sort((a,b)=>{
-        const minimumPulls=(source:DiscoverySource)=>source.id==='linkedin-guest'||source.id.startsWith('jobspy-')?3:0,aPulls=adaptivePullCounts.get(a.id)??0,bPulls=adaptivePullCounts.get(b.id)??0,aUnderMinimum=aPulls<minimumPulls(a),bUnderMinimum=bPulls<minimumPulls(b);
-        if(aUnderMinimum!==bUnderMinimum)return aUnderMinimum?-1:1;
-        if(aUnderMinimum&&bUnderMinimum&&aPulls!==bPulls)return aPulls-bPulls;
-        const ar:any=armChoice.get(a.id)?.rank??rankBySource.get(a.id),br:any=armChoice.get(b.id)?.rank??rankBySource.get(b.id),as=(Number(ar?.score??0)+.001)/(1+(adaptivePullCounts.get(a.id)??0)),bs=(Number(br?.score??0)+.001)/(1+(adaptivePullCounts.get(b.id)??0));return bs-as||a.id.localeCompare(b.id);
+    const pullAdaptive = async (): Promise<Array<{ ordinal: number; candidateId: string; candidate: DiscoveryCandidate }>> => {
+      if (!adaptive || Date.now() >= deadlineAt || adaptiveExhausted.size >= configuredSources.length) return [];
+      const ranking = store.adaptiveArmRanking(configuredSources.map(source => ({ id: source.id, label: source.label })));
+      const rankBySource = new Map<string, AdaptiveRank>(ranking.map(row => [row.sourceId, row]));
+      const armChoice = new Map<string, { arm: DiscoverySourceArm; rank: AdaptiveRank; progress?: ArmProgress }>();
+      const now = Date.now();
+      for (const source of configuredSources) {
+        if (adaptiveExhausted.has(source.id)) continue;
+        const arms = adaptiveArmsBySource.get(source.id);
+        if (!arms?.length) continue;
+        const ranked = new Map<string, AdaptiveRank>(store.adaptiveSearchArmRanking(source.id, arms).map(rank => [rank.armId, rank]));
+        const available = arms.flatMap(arm => {
+          const rank = ranked.get(arm.id);
+          const progress = adaptiveArmProgress.get(arm.id);
+          if (!rank || progress?.done || (!progress && rank.lastAt && now - Date.parse(rank.lastAt) < ADAPTIVE_SEARCH_COOLDOWN_MS)) return [];
+          return [{ arm, rank, progress }];
+        });
+        if (!available.length) {
+          adaptiveExhausted.add(source.id);
+          const cooling = arms.some(arm => !adaptiveArmProgress.has(arm.id) && ranked.get(arm.id)?.lastAt);
+          const reason = cooling ? "cooling-down" : "all-arms-queried";
+          store.recordDiscoveryEvent(id, {
+            phase: "querying-sources", type: "adaptive-source-exhausted", sourceId: source.id,
+            message: cooling ? `${source.label}: all remaining searches are cooling down` : `${source.label}: all search arms were queried`,
+            metadata: { reason, armCount: arms.length },
+          });
+          continue;
+        }
+
+        const seen = adaptiveSearchedFamilies.get(source.id);
+        const distinct = available.filter(item => !item.progress && !seen?.has(searchFamily(item.arm)));
+        if ((adaptivePullCounts.get(source.id) ?? 0) < minimumTargetedPulls(source.id) && distinct.length) {
+          const recentByFamily = new Map<string, string>();
+          for (const arm of arms) {
+            const family = searchFamily(arm);
+            const lastAt = ranked.get(arm.id)?.lastAt ?? "";
+            if (lastAt > (recentByFamily.get(family) ?? "")) recentByFamily.set(family, lastAt);
+          }
+          distinct.sort((a, b) =>
+            (recentByFamily.get(searchFamily(a.arm)) ?? "").localeCompare(recentByFamily.get(searchFamily(b.arm)) ?? "")
+            || (a.rank.lastAt ?? "").localeCompare(b.rank.lastAt ?? ""));
+          armChoice.set(source.id, distinct[0]);
+        } else {
+          available.sort((a, b) => Number(Boolean(b.progress)) - Number(Boolean(a.progress)) || b.rank.score - a.rank.score);
+          armChoice.set(source.id, available[0]);
+        }
+      }
+
+      const source = configuredSources.filter(row => !adaptiveExhausted.has(row.id)).sort((a, b) => {
+        const aPulls = adaptivePullCounts.get(a.id) ?? 0, bPulls = adaptivePullCounts.get(b.id) ?? 0;
+        const aUnderMinimum = aPulls < minimumTargetedPulls(a.id), bUnderMinimum = bPulls < minimumTargetedPulls(b.id);
+        if (aUnderMinimum !== bUnderMinimum) return aUnderMinimum ? -1 : 1;
+        if (aUnderMinimum && bUnderMinimum && aPulls !== bPulls) return aPulls - bPulls;
+        const aScore = armChoice.get(a.id)?.rank.score ?? rankBySource.get(a.id)?.score ?? 0;
+        const bScore = armChoice.get(b.id)?.rank.score ?? rankBySource.get(b.id)?.score ?? 0;
+        return (bScore + .001) / (1 + bPulls) - (aScore + .001) / (1 + aPulls) || a.id.localeCompare(b.id);
       })[0];
-      if(!source)return [];
-      const cursor=adaptiveCursors.get(source.id)??0,request=source.id==='linkedin-guest'?25:source.id.startsWith('jobspy-')?20:10,pullStarted=Date.now(),startedAt=new Date().toISOString(),choice=armChoice.get(source.id),selectionRank=choice?.rank??rankBySource.get(source.id);store.registerDiscoverySource(source);adaptivePullCounts.set(source.id,(adaptivePullCounts.get(source.id)??0)+1);
-      try{
-        store.updateDiscoveryPhase(id,"querying-sources",`Adaptive pull from ${choice?.arm.label??source.label}`);store.recordDiscoveryEvent(id,{phase:"querying-sources",type:"adaptive-source-selected",sourceId:source.id,cursor,message:`Selected ${choice?.arm.label??source.label} using measured v2 efficiency and exploration confidence`,metadata:{priorityScore:selectionRank?.score??0,expectedRewardPerMinute:selectionRank?.expectedRewardPerMinute??0,duplicatePenalty:selectionRank?.duplicates??0,evidence:selectionRank?.evidence??'sparse',searchArm:choice?.arm.metadata}});
-        const batch=await bounded(Math.min(timeoutMs,Math.max(1000,deadlineAt-Date.now())),controller.signal,active=>choice&&source.discoverArm?source.discoverArm(signaledContext(context,active),choice.arm,request):source.discover(signaledContext(context,active),cursor,request));
-        const pullArm=batch.arm??choice?.arm;if(pullArm)adaptivePulledArms.add(pullArm.id);
-        adaptiveCursors.set(source.id,batch.nextCursor);store.updateDiscoverySource(source.id,batch.nextCursor,batch.total,batch.candidates.length);
-        if(!adaptiveArmsBySource.has(source.id)&&(!batch.candidates.length||batch.nextCursor===cursor||(batch.total!==undefined&&batch.nextCursor>=batch.total)))adaptiveExhausted.add(source.id);
-        const eligible=batch.candidates.filter(candidate=>!candidate.boardUrl||store.candidateDisposition(candidate,"balanced")!=="skipped-recent"),priorIds=new Set(store.discoveryQueue(id,["pending","completed","expired"]).map(item=>item.candidateId));
-        const enqueue=store.enqueueDiscoveryCandidates(id,eligible.map(candidate=>({id:candidateId(candidate),candidate:{...candidate,contributingSources:[candidate.sourceId]}})));
-        const all=store.discoveryQueue(id),added=all.filter(item=>!priorIds.has(item.candidateId));
-        store.db.prepare("UPDATE discovery_runs SET queued_count=? WHERE id=?").run(counts.processed+all.length,id);
-        store.recordDiscoveryPull({runId:id,armId:pullArm?.id??`source:${source.id}`,sourceId:source.id,label:pullArm?.label??source.label,startedAt,durationMs:Date.now()-pullStarted,cursor,requested:request,returned:batch.candidates.length,eligible:eligible.length,duplicates:enqueue.duplicates,metadata:{priorityScore:selectionRank?.score??0,expectedRewardPerMinute:selectionRank?.expectedRewardPerMinute??0,queuedUnique:enqueue.queued,exhaustedReason:batch.exhaustedReason,searchArm:pullArm?.metadata}});
-        return added;
-      }catch(error){const failure=classifyError(error);sourceErrors++;if(choice)adaptivePulledArms.add(choice.arm.id);else adaptiveExhausted.add(source.id);store.updateDiscoverySource(source.id,cursor,undefined,0,failure.message);store.recordDiscoveryPull({runId:id,armId:choice?.arm.id??`source:${source.id}`,sourceId:source.id,label:choice?.arm.label??source.label,startedAt,durationMs:Date.now()-pullStarted,cursor,requested:request,returned:0,eligible:0,failures:1,metadata:{searchArm:choice?.arm.metadata}});store.recordDiscoveryEvent(id,{phase:"querying-sources",type:"adaptive-source-failed",sourceId:source.id,level:"error",message:`${choice?.arm.label??source.label}: ${failure.message}`});return [];}
+      if (!source) return [];
+
+      const choice = armChoice.get(source.id);
+      const cursor = choice ? choice.progress?.cursor ?? 0 : adaptiveCursors.get(source.id) ?? 0;
+      const page = choice ? (choice.progress?.pulls ?? 0) + 1 : undefined;
+      const request = source.id === "linkedin-guest" ? 25 : source.id.startsWith("jobspy-") ? 20 : 10;
+      const pullStarted = Date.now(), startedAt = new Date().toISOString();
+      const selectionRank = choice?.rank ?? rankBySource.get(source.id);
+      const searchMetadata = { page, searchArm: choice?.arm.metadata };
+      store.registerDiscoverySource(source);
+      adaptivePullCounts.set(source.id, (adaptivePullCounts.get(source.id) ?? 0) + 1);
+      if (choice) {
+        const seen = adaptiveSearchedFamilies.get(source.id) ?? new Set<string>();
+        seen.add(searchFamily(choice.arm));
+        adaptiveSearchedFamilies.set(source.id, seen);
+      }
+      try {
+        store.updateDiscoveryPhase(id, "querying-sources", `Adaptive pull from ${choice?.arm.label ?? source.label}`);
+        store.recordDiscoveryEvent(id, {
+          phase: "querying-sources", type: "adaptive-source-selected", sourceId: source.id, cursor,
+          message: `Selected ${choice?.arm.label ?? source.label}`,
+          metadata: { priorityScore: selectionRank?.score ?? 0, expectedRewardPerMinute: selectionRank?.expectedRewardPerMinute ?? 0,
+            duplicatePenalty: selectionRank?.duplicates ?? 0, evidence: selectionRank?.evidence ?? "sparse", ...searchMetadata },
+        });
+        const batch = await bounded(Math.min(timeoutMs, Math.max(1000, deadlineAt - Date.now())), controller.signal, active => {
+          const sourceContext = signaledContext(context, active);
+          return choice && source.discoverArm
+            ? source.discoverArm(sourceContext, choice.arm, request, cursor)
+            : source.discover(sourceContext, cursor, request);
+        });
+        const pullArm = batch.arm ?? choice?.arm;
+        const reachedEnd = Boolean(batch.exhaustedReason) || !batch.candidates.length || batch.nextCursor <= cursor
+          || (batch.total !== undefined && batch.nextCursor >= batch.total);
+        const pageLimit = source.id === "linkedin-guest" && page === 2 && !reachedEnd;
+        if (choice && page !== undefined) {
+          adaptiveArmProgress.set(choice.arm.id, { pulls: page, cursor: batch.nextCursor,
+            done: source.id !== "linkedin-guest" || reachedEnd || pageLimit });
+        } else {
+          adaptiveCursors.set(source.id, batch.nextCursor);
+          if (reachedEnd) adaptiveExhausted.add(source.id);
+        }
+        store.updateDiscoverySource(source.id, batch.nextCursor, batch.total, batch.candidates.length);
+
+        const eligible = batch.candidates.filter(candidate => !candidate.boardUrl || store.candidateDisposition(candidate, "balanced") !== "skipped-recent");
+        const priorIds = new Set(store.discoveryQueue(id, ["pending", "completed", "expired"]).map(item => item.candidateId));
+        const enqueue = store.enqueueDiscoveryCandidates(id, eligible.map(candidate => ({
+          id: candidateId(candidate), candidate: { ...candidate, contributingSources: [candidate.sourceId] },
+        })));
+        const all = store.discoveryQueue(id);
+        store.db.prepare("UPDATE discovery_runs SET queued_count=? WHERE id=?").run(counts.processed + all.length, id);
+        store.recordDiscoveryPull({
+          runId: id, armId: pullArm?.id ?? `source:${source.id}`, sourceId: source.id, label: pullArm?.label ?? source.label,
+          startedAt, durationMs: Date.now() - pullStarted, cursor, requested: request, returned: batch.candidates.length,
+          eligible: eligible.length, duplicates: enqueue.duplicates, metadata: {
+            ...searchMetadata, searchArm: pullArm?.metadata, nextCursor: batch.nextCursor,
+            priorityScore: selectionRank?.score ?? 0, expectedRewardPerMinute: selectionRank?.expectedRewardPerMinute ?? 0,
+            queuedUnique: enqueue.queued, exhaustedReason: batch.exhaustedReason ?? (pageLimit ? "run-page-limit" : reachedEnd ? "end-of-results" : undefined),
+          },
+        });
+        return all.filter(item => !priorIds.has(item.candidateId));
+      } catch (error) {
+        const failure = classifyError(error);
+        sourceErrors++;
+        if (choice) adaptiveArmProgress.set(choice.arm.id, { cursor, pulls: page ?? 1, done: true });
+        else adaptiveExhausted.add(source.id);
+        store.updateDiscoverySource(source.id, cursor, undefined, 0, failure.message);
+        store.recordDiscoveryPull({
+          runId: id, armId: choice?.arm.id ?? `source:${source.id}`, sourceId: source.id, label: choice?.arm.label ?? source.label,
+          startedAt, durationMs: Date.now() - pullStarted, cursor, requested: request, returned: 0, eligible: 0, failures: 1,
+          metadata: searchMetadata,
+        });
+        store.recordDiscoveryEvent(id, { phase: "querying-sources", type: "adaptive-source-failed", sourceId: source.id,
+          level: "error", message: `${choice?.arm.label ?? source.label}: ${failure.message}` });
+        return [];
+      }
     };
     if(adaptive)await pullAdaptive();
     const queue = store.discoveryQueue(id);
@@ -790,8 +923,8 @@ export async function discover(
               const needsEnrichment=(job.description?.trim().length??0)<160;
               const processed=processJob(job,{store,profile,sourceId:candidate.sourceId,provider:candidate.provider??'browser',scanId,discoveryRunId:id,candidateId:idValue,boardUrl:candidate.boardUrl,candidate:normalizedCandidate,employerId,enrichmentStatus:needsEnrichment?'pending':'not-needed'});
               const netherlands=isNetherlandsJob(processed.job,profile);
-              if(netherlands){store.observeVacancy(employerId,candidate.sourceId,processed.job,fingerprint(processed.job),processed.decision.retain);if(adaptive)store.recordDiscoveryOutcome(id,processed.id,normalizedCandidate,processed.job.postedAt,{isNew:processed.write==='new',matchState:processed.decision.matchState});}
-              if(netherlands&&processed.decision.retain){matches++;processed.write==='new'?newJobs++:refreshedJobs++;if(needsEnrichment){counts.descriptionCandidates++;counts.deferredEnrichments++;}if(processed.decision.evidence?.matchedFrom==='description')counts.descriptionMatches++;}
+              if(netherlands){store.observeVacancy(employerId,candidate.sourceId,processed.job,fingerprint(processed.job),processed.decision.retain);if(adaptive&&processed.id)store.recordDiscoveryOutcome(id,processed.id,normalizedCandidate,processed.job.postedAt,{isNew:processed.write==='new',matchState:processed.decision.matchState});}
+              if(netherlands&&processed.decision.retain){matches++;processed.write==='new'?newJobs++:refreshedJobs++;if((processed.job.description?.trim().length??0)<160){counts.descriptionCandidates++;counts.deferredEnrichments++;}if(processed.decision.evidence?.matchedFrom==='description')counts.descriptionMatches++;}
               else counts.nonmatching++;
             }
             if(collection && candidate.boardUrl && !candidate.jobs){

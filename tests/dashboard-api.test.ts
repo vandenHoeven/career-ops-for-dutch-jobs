@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { createDashboardApi } from "../src/dashboard-api.js";
 import { Store } from "../src/database.js";
 import type { JobPosting } from "../src/types.js";
 import { loadProfile } from "../src/config.js";
+import { DiscoveryWorkerManager } from "../src/discovery-worker-manager.js";
 
 test("dashboard API validates review and application writes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "diego-dashboard-")), store = new Store(join(dir, "test.sqlite"));
@@ -26,6 +28,9 @@ test("dashboard API validates review and application writes", async () => {
     const withdrawn = await fetch(`${base}/api/v1/jobs/${job.id}/application`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ stage: "withdrawn" }) }); assert.equal(withdrawn.status, 200);
     const history: any = await (await fetch(`${base}/api/v1/jobs/${job.id}/application/history`)).json(); assert.equal(history.items[0].to_stage, "withdrawn"); assert.equal(history.items[1].to_stage, "second_interview"); assert.ok(history.items[0].occurred_at);
     const list: any = await (await fetch(`${base}/api/v1/jobs?eligibility=all`)).json(); assert.equal(list.total, 1); assert.equal(list.items.length, 1);assert.equal(list.items[0].location_access_tier,'medium');assert.equal(list.items[0].locationAccess.matchedCity,'Amsterdam');
+    const search = await (await fetch(`${base}/api/v1/jobs?q=python+scientist+amster`)).json();
+    assert.equal(search.total, 1);
+    assert.equal(search.items[0].id, job.id);
     const medium:any=await (await fetch(`${base}/api/v1/jobs?eligibility=all&locationAccess=medium`)).json();assert.equal(medium.total,1);
     const easy:any=await (await fetch(`${base}/api/v1/jobs?eligibility=all&locationAccess=easy`)).json();assert.equal(easy.total,0);
     const trace: any = await (await fetch(`${base}/api/v1/jobs/${job.id}/trace`)).json();
@@ -54,4 +59,106 @@ test("dashboard startup recovers an orphaned discovery as interrupted",async()=>
   const dir=mkdtempSync(join(tmpdir(),"diego-dashboard-recovery-")),store=new Store(join(dir,"test.sqlite"));store.claimTimedDiscoveryRun("orphan",300_000);const server=createDashboardApi(store);await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));const address=server.address();if(!address||typeof address==="string")throw new Error("No address");
   try{const status:any=await (await fetch(`http://127.0.0.1:${address.port}/api/v1/discovery/status`)).json(),row=store.db.prepare("SELECT status,phase FROM discovery_runs WHERE id='orphan'").get() as any;assert.deepEqual(status,{active:false,run:null});assert.equal(row.status,"interrupted");assert.equal(row.phase,"cancelled");}
   finally{await new Promise<void>(resolve=>server.close(()=>resolve()));store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test("loading a plan is read-only and an unavailable forecast still allows discovery to start", async t => {
+  const store = new Store(":memory:");
+  const start = t.mock.method(DiscoveryWorkerManager.prototype, "start", () => {});
+  const server = createDashboardApi(store);
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const base = `http://127.0.0.1:${address.port}/api/v1/discovery`;
+    const changes = () => store.db.prepare("SELECT total_changes() n").get()?.n;
+    const before = changes();
+    const plan = await fetch(`${base}/plan?durationMinutes=5`);
+    const body = await plan.json();
+    assert.equal(plan.status, 200);
+    assert.equal(body.forecast.selectedForecast.durationMinutes, 5);
+    assert.ok(Date.parse(body.generatedAt));
+    assert.equal(body.forecast.explanation.algorithm, "Negative binomial count model");
+    assert.equal(changes(), before);
+
+    const post = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durationMinutes: 5 }) };
+    const preview = await fetch(`${base}/forecast`, post);
+    assert.equal(preview.status, 200);
+    await preview.json();
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM discovery_forecast_previews").get()?.n, 1);
+
+    const withForecast = await fetch(base, post);
+    const snapshotted = await withForecast.json();
+    assert.equal(withForecast.status, 202);
+    assert.ok(store.db.prepare("SELECT 1 FROM discovery_forecasts WHERE run_id=?").get(snapshotted.id));
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM discovery_forecast_previews").get()?.n, 1);
+    store.interruptDiscoveryRun(snapshotted.id);
+
+    t.mock.method(store, "adaptiveForecast", () => { throw new Error("Evidence unavailable"); });
+    const started = await fetch(base, post);
+    const run = await started.json();
+    assert.equal(started.status, 202);
+    assert.equal(start.mock.callCount(), 2);
+    assert.deepEqual(start.mock.calls[1].arguments, [run.id, 5]);
+    assert.equal(store.db.prepare("SELECT event_type FROM discovery_run_events WHERE run_id=?").get(run.id)?.event_type, "forecast-snapshot-failed");
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+  }
+});
+
+test("dashboard retries stale discovery recovery after SQLite write contention", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "diego-dashboard-busy-"));
+  const path = join(dir, "test.sqlite");
+  const store = new Store(path);
+  const writer = new DatabaseSync(path);
+  store.db.exec("PRAGMA busy_timeout=0");
+  const recover = t.mock.method(store, "recoverStaleDiscoveryRuns");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const server = createDashboardApi(store);
+
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const base = `http://127.0.0.1:${address.port}`;
+
+    const runId = "stale";
+    const candidate = { sourceId: "fixture", company: "Example" };
+    store.startDiscoveryRun(runId, undefined, 10);
+    store.enqueueDiscoveryCandidates(runId, [{ id: "candidate", candidate }]);
+    store.startDiscoveryTask(runId, "candidate", "worker", candidate);
+    store.db.prepare("UPDATE discovery_runs SET heartbeat_at=NULL WHERE id=?").run(runId);
+
+    writer.exec("BEGIN IMMEDIATE");
+    t.mock.timers.tick(1_000);
+    assert.equal(recover.mock.callCount(), 1);
+    assert.equal((recover.mock.calls[0].error as { errcode?: number }).errcode, 5);
+
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).ok, true);
+    const status = await fetch(`${base}/api/v1/discovery/status`);
+    assert.equal(status.status, 200);
+    assert.equal((await status.json()).run.id, runId);
+    assert.equal(recover.mock.callCount(), 1);
+
+    writer.exec("ROLLBACK");
+    t.mock.timers.tick(4_999);
+    assert.equal(recover.mock.callCount(), 1);
+    t.mock.timers.tick(1);
+    assert.equal(recover.mock.callCount(), 2);
+    assert.equal(recover.mock.calls[1].result, 1);
+
+    const recovered = await fetch(`${base}/api/v1/discovery/status`);
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(await recovered.json(), { active: false, run: null });
+    assert.equal(store.db.prepare("SELECT status FROM discovery_runs WHERE id=?").get(runId)?.status, "interrupted");
+    assert.equal(store.db.prepare("SELECT 1 FROM discovery_run_tasks WHERE run_id=?").get(runId), undefined);
+    assert.equal(store.pendingDiscoveryCount(runId), 1);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    writer.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

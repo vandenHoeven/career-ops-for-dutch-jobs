@@ -5,7 +5,7 @@ import type {
   RawJob,
   WorkArrangement,
 } from "./types.js";
-import { hardExclusion, hasTechnicalEvidence } from "./scoring.js";
+import { hardExclusion } from "./scoring.js";
 import { assessLocation } from './locations.js';
 import { phrase, jobSpecificText } from './text.js';
 
@@ -59,102 +59,59 @@ export function detectWorkArrangement(
   return "unknown";
 }
 
-export function matchJob(
-  job: RawJob,
-  profile: ProfileConfig,
-): MatchEvidence | null {
+export function matchJob(job: RawJob, profile: ProfileConfig): MatchEvidence | null {
   if (hardExclusion(job, profile)) return null;
+  return roleEvidence(job, profile, assessLocation(job, profile));
+}
+
+function roleEvidence(job: RawJob, profile: ProfileConfig, location: ReturnType<typeof assessLocation>): MatchEvidence | null {
+  if (location.state !== "netherlands") return null;
   const title = normalizeText(job.title);
-  if (
-    profile.excludeTitleTerms.some((term) =>
-      phrase(title, term),
-    )
-  )
-    return null;
-  let roleFamily = "",
-    roleTerm = "";
-  let matchedFrom: MatchEvidence["matchedFrom"] = "title";
-  for (const [family, terms] of Object.entries(profile.roleFamilies)) {
-    const hit = terms.find((term) => phrase(title, term));
-    if (hit) {
-      roleFamily = family;
-      roleTerm = hit;
-      break;
+  const description = normalizeText(jobSpecificText(job.description ?? ""));
+  const jobText = normalizeText(`${jobSpecificText(job.summary ?? "")} ${description}`);
+  const allText = `${title} ${jobText}`;
+  const structured = normalizeText((job.structuredRoleTerms ?? []).join(" "));
+  const infer = plausibleTitle(job, profile);
+  const fieldsInspected = [
+    "title",
+    ...(job.summary ? ["summary"] : []),
+    ...(job.description ? ["description"] : []),
+    ...(job.structuredRoleTerms?.length ? ["structured metadata"] : []),
+  ];
+  const matches: Array<{ evidence: MatchEvidence; quality: number; technicalCount: number }> = [];
+  const families = new Set([...Object.keys(profile.roleFamilies), ...Object.keys(profile.descriptionRoleTerms ?? {}), ...Object.keys(profile.structuredRoleTerms ?? {})]);
+  for (const roleFamily of families) {
+    const technical = profile.technicalEvidenceTerms?.[roleFamily] ?? [];
+    const technicalTerms = technical.filter(term => includesNormalizedTerm(allText, term));
+    const required = (profile.evidenceRequiredTitleTerms?.[roleFamily] ?? []).map(normalizeText);
+    const exact = (profile.roleFamilies[roleFamily] ?? [])
+      .filter(term => phrase(title, term) && !required.includes(normalizeText(term)))
+      .sort((a, b) => b.length - a.length)[0];
+    const common = { roleFamily, locationTerm: location.evidence[0] ?? "Netherlands", technicalTerms, fieldsInspected };
+    if (exact && (roleFamily !== "research" || !technical.length || technicalTerms.length)) {
+      matches.push({ evidence: { ...common, roleTerm: exact, matchedFrom: "title", confidence: "high" }, quality: 3, technicalCount: technicalTerms.length });
     }
+    if (!infer || technicalTerms.length < (profile.minimumDescriptionTechnicalEvidence ?? 1)) continue;
+
+    const descriptionTerms = profile.descriptionRoleTerms?.[roleFamily] ?? [];
+    const corroborated = descriptionTerms.find(term => phrase(description, term) && technical.some(signal =>
+      phrase(description, signal) && !phrase(term, signal) && !phrase(signal, term)
+    ));
+    const structuredTerm = profile.structuredRoleTerms?.[roleFamily]?.find(term => includesNormalizedTerm(structured, term));
+    const roleTerm = corroborated ?? descriptionTerms.find(term => includesNormalizedTerm(jobText, term)) ?? structuredTerm;
+    if (!roleTerm) continue;
+    const fromStructured = Boolean(structuredTerm && (corroborated || roleTerm === structuredTerm));
+    matches.push({
+      evidence: { ...common, roleTerm: fromStructured ? structuredTerm! : roleTerm,
+        matchedFrom: fromStructured ? "structured" : "description",
+        confidence: corroborated || fromStructured ? "medium" : "low",
+        ...(corroborated ? { confirmedFit: true } : {}) },
+      quality: corroborated ? 2 : 1,
+      technicalCount: technicalTerms.length,
+    });
   }
-  if (!roleFamily && plausibleTitle(job, profile)) {
-    const description = normalizeText(
-      `${job.summary ?? ""} ${jobSpecificText(job.description ?? "")}`,
-    );
-    for (const [family, terms] of Object.entries(
-      profile.descriptionRoleTerms ?? {},
-    )) {
-      const hit = terms.find((term) =>
-        includesNormalizedTerm(description, term),
-      );
-      if (hit) {
-        roleFamily = family;
-        roleTerm = hit;
-        matchedFrom = "description";
-        break;
-      }
-    }
-  }
-  if (!roleFamily && plausibleTitle(job,profile) && job.structuredRoleTerms?.length) {
-    const structured = normalizeText(job.structuredRoleTerms.join(" "));
-    for (const [family, terms] of Object.entries(
-      profile.structuredRoleTerms ?? {},
-    )) {
-      const hit = terms.find((term) =>
-        includesNormalizedTerm(structured, term),
-      );
-      if (hit) {
-        roleFamily = family;
-        roleTerm = hit;
-        matchedFrom = "structured";
-        break;
-      }
-    }
-  }
-  if (!roleFamily) return null;
-  if (
-    (matchedFrom !== "title" || roleFamily === "research") &&
-    !hasTechnicalEvidence(job, roleFamily, profile)
-  )
-    return null;
-  const all = normalizeText(
-    `${job.title} ${job.summary ?? ""} ${jobSpecificText(job.description ?? "")}`,
-  );
-  const technicalTerms = (
-    profile.technicalEvidenceTerms?.[roleFamily] ?? []
-  ).filter((term) => includesNormalizedTerm(all, term));
-  if (
-    matchedFrom !== "title" &&
-    technicalTerms.length < (profile.minimumDescriptionTechnicalEvidence ?? 1)
-  )
-    return null;
-  const location = assessLocation(job, profile);
-  if(location.state !== 'netherlands') return null;
-  const locationTerm = location.evidence[0] ?? 'Netherlands';
-  return {
-    roleFamily,
-    roleTerm,
-    locationTerm,
-    matchedFrom,
-    confidence:
-      matchedFrom === "title"
-        ? "high"
-        : matchedFrom === "structured"
-          ? "medium"
-          : "low",
-    technicalTerms,
-    fieldsInspected: [
-      "title",
-      ...(job.summary ? ["summary"] : []),
-      ...(job.description ? ["description"] : []),
-      ...(job.structuredRoleTerms?.length ? ["structured metadata"] : []),
-    ],
-  };
+  matches.sort((a, b) => b.quality - a.quality || b.technicalCount - a.technicalCount || b.evidence.roleTerm.length - a.evidence.roleTerm.length);
+  return matches[0]?.evidence ?? null;
 }
 
 export function isPlausibleRecallCandidate(
@@ -184,7 +141,7 @@ export interface JobDecision {
 }
 export function evaluateJob(job: RawJob, profile: ProfileConfig): JobDecision {
   const location = assessLocation(job, profile), exclusion = hardExclusion(job, profile);
-  const evidence = matchJob(job, profile);
+  const evidence = exclusion ? null : roleEvidence(job, profile, location);
   const titleFamily = Object.entries(profile.roleFamilies).find(([,terms])=>terms.some(t=>phrase(job.title,t)))?.[0];
   const roleFamily = evidence?.roleFamily ?? titleFamily ?? 'unclassified';
   const fieldsInspected = ['title','location',...(job.countryCode?['countryCode']:[]),...(job.summary?['summary']:[]),...(job.description?['description']:[]),...(job.structuredRoleTerms?.length?['structured metadata']:[])];

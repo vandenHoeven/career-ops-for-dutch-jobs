@@ -30,6 +30,51 @@ For a quick installation check:
 npm run dev -- doctor
 ```
 
+## Docker and private browser access
+
+Docker packages the Node server, dashboard, Playwright Chromium, and the optional pinned JobSpy runtime together. The Compose setup reuses the existing `data` and `config` directories, so jobs, notes, application documents, backups, and Settings changes remain on the host and survive container replacement.
+
+Use one dashboard instance per database. Press `Ctrl+C` to stop the PowerShell server before starting Docker. Run `docker compose stop diego` before switching back to `npm run dev:api`. Let standalone scans or discovery commands using the same database finish before switching.
+
+### Run with Docker
+
+Install and start Docker Desktop, then run this from the project directory:
+
+```powershell
+docker compose up --build -d
+Invoke-RestMethod http://127.0.0.1:4310/health
+```
+
+The first build downloads the Node, Python, and Chromium runtime layers and can take several minutes. Later starts can use:
+
+```powershell
+docker compose up -d
+```
+
+Open <http://127.0.0.1:4310> on the desktop. Stop the application manually with:
+
+```powershell
+docker compose down
+```
+
+`docker compose down` does not remove the bind-mounted data. Do not delete `data` or `config` unless you deliberately want to delete the corresponding local state. `.env.local` is passed to the container at runtime and is never copied into the image.
+
+### Open it privately from another machine
+
+For access from the laptop at home or away, install Tailscale on both machines and sign them into the same tailnet. With the container running, start a foreground private HTTPS proxy on the desktop:
+
+```powershell
+tailscale serve 4310
+```
+
+Open the displayed `https://...ts.net` URL on the laptop while Tailscale is connected. Press `Ctrl+C` in the Serve terminal when finished. Tailscale Serve is private to the tailnet; do not replace it with Tailscale Funnel, router port forwarding, or a publicly published Docker port. See the [Tailscale Serve documentation](https://tailscale.com/docs/features/tailscale-serve) for client setup and access-control details.
+
+The container listens on all of its own interfaces, but Compose publishes port 4310 only on the host's `127.0.0.1`. This lets the local Tailscale proxy reach the app without exposing its unauthenticated API directly to the LAN or internet.
+
+### Move the installation later
+
+Stop the server before copying an installation to another computer. Copy `data`, `config`, and `.env.local` together, including any SQLite `-wal` and `-shm` files, then build and start Compose on the destination. This avoids creating a database copy from files captured at different points in time.
+
 ## Dashboard guide
 
 ### Overview
@@ -67,6 +112,8 @@ Jobs is the review table. It combines strong and possible matches by default and
 
 Open a job to see the complete evidence behind its classification and score: role evidence, location evidence, source history, points ledger, description, and discovery trace. From there you can save or decline it, change its application stage, add notes and follow-up dates, and attach application documents.
 
+Search combines words across the title, company, location, summary, and description. For example, `machine learning Utrecht` can match a role title and a city in different fields. Search defaults to relevance. The score view puts confirmed matches first and can rank a vacancy with corroborated duties above a weaker exact-title match.
+
 Excluded observations remain available through the match-state filters, so uncertain or rejected records do not silently disappear.
 
 ### Applications
@@ -75,7 +122,9 @@ Applications can be managed as a board or table. The pipeline uses these exact s
 
 `saved`, `preparing`, `applied`, `screening`, `interview` (First interview), `second_interview`, `assessment`, `offer`, `hired`, `rejected`, and `withdrawn`.
 
-Cards can be moved between exact workflow columns. Hired applications remain in the Offer column, while Rejected and Withdrawn use separate collapsible outcome columns. The job detail page stores the precise stage, applied date, next follow-up, notes, documents, and status history.
+Drag a card to another column or use its stage selector. Each card shows the original **Applied** date and the latest move into its current stage, for example **Moved to First interview · 28 Nov**. Editing notes or reminders leaves the stage date unchanged. Older cards without a recorded move show **Stage date unavailable**.
+
+Hired applications appear in the Offer column. Rejected and Withdrawn have separate collapsible columns. Follow-up reminders are available in the Applications table, job details, and the Overview’s **Follow-ups due** list. Job details also show notes, documents, and the full stage history.
 
 ### Employers
 
@@ -136,11 +185,11 @@ The forecast uses only runs from the expected-reward-per-second generation of ad
 
 The model accounts for recent run yield per productive minute, time since the previous run, per-source recovery, operational reliability, duplicate pressure, diminishing returns, and Amsterdam-local weekday evidence. Older compatible evidence decays gradually over approximately eight weeks. Weekday effects are deliberately restrained until enough observations exist for that weekday.
 
-Forecasts are saved when generated, and the run-start forecast is reconciled with the final fresh-strong outcome. The dashboard labels results **Early estimate** until at least 40 reconciled forecasts demonstrate acceptable 80% interval coverage; only then can it show **Calibrated estimate**.
+The dashboard loads one forecast for all four durations, and changing the selection uses the estimates already on the page. Open **How this forecast works** to see the negative binomial model, its inputs, the timing rules, and the starting source priorities. The forecast saved when a run starts is reconciled with the final fresh-strong outcome. The dashboard labels results **Early estimate** until at least 40 reconciled forecasts demonstrate acceptable 80% interval coverage.
 
 Waiting advice compares now, 6 hours, 12 hours, and tomorrow. A later time is recommended only when its expected improvement is at least 20% and at least half a match, avoiding false minute-level precision.
 
-LinkedIn Guest and every enabled JobSpy platform receive at least three targeted pulls before normal yield ranking takes over. Current pull sizes are 25 results for LinkedIn Guest, 20 requested results for JobSpy, and 10 candidates for other discovery sources. JobSpy applies its own per-search caps after that request.
+LinkedIn Guest and every enabled JobSpy platform get priority for their first three available pulls. Where possible, those pulls cover different role families, starting with the least recently searched. Current pull sizes are 25 results for LinkedIn Guest, 20 requested results for JobSpy, and 10 candidates for other discovery sources. JobSpy applies its own per-search caps after that request.
 
 Timed runs start with six candidate-processing workers. Concurrency is bounded per destination host and provider: Workday and Ashby use one request per host, other hosts use at most two, and recent provider failures can reduce that provider's capacity without slowing unrelated sources. Five consecutive transient failures open a circuit for the affected host or provider.
 
@@ -179,6 +228,8 @@ npm run dev:api
 
 Rescoring preserves applications, notes, review states, documents, and first-seen dates.
 
+When upgrading the scoring rules, run `npm.cmd run dev -- rescore --all --outdated-only` with the dashboard stopped. This updates stored jobs with older scoring or profile versions in batches. The first open after the upgrade builds the search index from existing jobs.
+
 Employer discovery is automatic. [`config/sources.json`](config/sources.json) is an optional override for corrected or unsupported employer boards, not the main way to populate the database. Verified benchmark career URLs live in [`config/employers.json`](config/employers.json).
 
 ## Discovery sources
@@ -203,7 +254,7 @@ DIEGO_LINKEDIN_GUEST_KEYWORDS="data scientist OR machine learning engineer"
 DIEGO_LINKEDIN_GUEST_LOCATION=Netherlands
 ```
 
-Timed discovery starts from the 25 newest results and continues through later pages while there is useful capacity.
+Timed discovery uses focused profile queries and continues from each query’s returned offset, with up to two pulls per query per run. Plausible listings go to the existing background queue for descriptions.
 
 ### JobSpy
 
@@ -225,6 +276,8 @@ DIEGO_JOBSPY_GLASSDOOR_PERMISSION_CONFIRMED=true
 An unconfirmed platform is neither registered nor queried. JobSpy's LinkedIn scraper is intentionally unavailable through this bridge; LinkedIn Guest is a separate adapter.
 
 JobSpy uses focused role/city search arms. The default freshness window is seven days (`168` hours), with a maximum of 15 results per national role search, 10 per preferred-city search, and 100 per platform per collection call. The hard platform cap is 200.
+
+Custom `DIEGO_JOBSPY_QUERIES` are combined with profile queries. Set `DIEGO_JOBSPY_PROFILE_QUERIES=false` with explicit queries to use only your custom searches.
 
 Common overrides:
 
@@ -286,7 +339,7 @@ Default storage:
 - uploaded application documents: managed under the local data directory
 - search profile: `config/profile.json`
 
-Override the data locations with `DIEGO_DATA_DIR` or `DIEGO_DB_PATH`.
+Override the data locations with `DIEGO_DATA_DIR` or `DIEGO_DB_PATH`. Server binding can be changed with `DIEGO_HOST` or `serve --host`; it remains `127.0.0.1` by default. The Docker configuration uses `0.0.0.0` only inside the container and restricts the published host port separately.
 
 Only public HTTPS pages are collected. Redirects are validated and limited, private-network destinations and credentials in URLs are rejected, and the collectors do not bypass authentication, CAPTCHAs, or access controls. Experimental sources fail independently and do not abort unrelated sources.
 
@@ -315,6 +368,14 @@ ExperimentalWarning: SQLite is an experimental feature
 ```
 
 This is a Node runtime warning, not a Diego startup failure. The line after it should show the dashboard address. An actual startup failure includes an error such as `EADDRINUSE`.
+
+### SQLite reports `database is locked`
+
+Background recovery retries after five seconds if SQLite is busy. If the lock persists, check that PowerShell, Docker, and any maintenance commands are using the database one at a time.
+
+### The discovery forecast times out
+
+Select **Retry** to request a new forecast. Discovery can start while the forecast loads. The latest successful estimate stays visible if a refresh fails.
 
 ### Dashboard does not open
 
@@ -353,6 +414,7 @@ npm run dev -- discovery-failures --retryable
 
 # Maintenance
 npm run dev -- rescore --all
+npm run dev -- rescore --all --outdated-only
 npm run dev -- enrich --pending --limit 100
 
 # Legacy candidate-budget discovery
@@ -377,6 +439,7 @@ The browser uses the local JSON API. The most useful integration endpoints are:
 - `GET /api/v1/source-performance`
 - `GET /api/v1/coverage` and `GET /api/v1/coverage/overlap`
 - `GET /api/v1/discovery/plan?durationMinutes=10`
+- `POST /api/v1/discovery/forecast` with `{ "durationMinutes": 10 }` to save a preview
 - `POST /api/v1/discovery` with `{ "durationMinutes": 10 }`
 - `GET /api/v1/discovery/active`
 - `GET /api/v1/discovery/runs` and `GET /api/v1/discovery/runs/:id`
@@ -388,6 +451,8 @@ The browser uses the local JSON API. The most useful integration endpoints are:
 - `GET|PUT /api/v1/profile`
 
 Jobs support query filters including `q`, `company`, `roleFamily`, `provider`, `status`, `matchState`, `minScore`, `reviewState`, `applicationStage`, `seniority`, `workArrangement`, `locationAccess`, `sort`, `limit`, and `offset`.
+
+`GET /api/v1/discovery/plan` is read-only and returns all four duration estimates, waiting options, and the inputs behind the forecast and source ranking. In `GET /api/v1/applications`, `stage_changed_at` is the latest recorded entry into the current stage and is `null` when that history is unavailable.
 
 ## Development
 

@@ -1,20 +1,49 @@
 import {randomUUID} from 'node:crypto';
 import {resolve} from 'node:path';
+import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
 import {Store} from './database.js';
 import {dataDir,loadProfile} from './config.js';
 import {createHttpContext} from './http.js';
 import {enrichJob,withEnrichmentSource} from './enrichment.js';
 import {processJob} from './processing.js';
+import {profileFingerprint, SCORING_VERSION} from './scoring.js';
 import {createEnrichmentLimiter} from './enrichment-limiter.js';
 import type {RawJob,FetchContext,ProviderId} from './types.js';
 function raw(row:any):RawJob{const payload=JSON.parse(row.raw_json??'{}');return {countryCode:payload._diegoCountryCode??payload.countryCode,structuredRoleTerms:payload._diegoStructuredRoleTerms,workArrangement:row.work_arrangement,externalId:row.external_id??undefined,company:row.company,title:row.title,location:row.location,description:row.description??undefined,summary:row.summary??undefined,url:row.canonical_url,applyUrl:row.apply_url??undefined,postedAt:row.posted_at??undefined,firstObservedAt:row.provider_first_observed_at??undefined,raw:payload};}
 function allRows(store:Store):any[]{const rows:any[]=[],statement=store.db.prepare("SELECT * FROM jobs WHERE id>? ORDER BY id LIMIT 500");let after="";for(;;){const batch=statement.all(after) as any[];rows.push(...batch);if(batch.length<500)return rows;after=batch.at(-1).id;}}
-export async function rescoreJobs(options:{store?:Store;jobId?:string}={}):Promise<{updated:number}>{
- const store=options.store??new Store(),owned=!options.store,profile=await loadProfile();let updated=0;
+export async function rescoreJobs(options:{store?:Store;jobId?:string;outdatedOnly?:boolean}={}):Promise<{updated:number}>{
+ const store=options.store??new Store(),owned=!options.store;let updated=0;
  try{
-  const rows=options.jobId?[store.job(options.jobId)].filter(Boolean):allRows(store);
-  for(const row of rows as any[]){const board=store.db.prepare('SELECT board_url FROM source_observations WHERE job_id=? AND board_url IS NOT NULL ORDER BY observed_at DESC LIMIT 1').get(row.id) as any;processJob(raw(row),{store,profile,sourceId:row.source_id,provider:row.provider,existingId:row.id,enrichmentStatus:row.enrichment_status,enrichmentError:row.enrichment_error,candidate:{sourceId:row.source_id,company:row.company,provider:row.provider,boardUrl:board?.board_url}});updated++;}
-  if(!options.jobId){
+  const profile = await loadProfile();
+  const boardFor = store.db.prepare('SELECT board_url FROM source_observations WHERE job_id=? AND board_url IS NOT NULL ORDER BY observed_at DESC LIMIT 1');
+  const rescoreRow = (row: any) => {
+    const board = boardFor.get(row.id);
+    processJob(raw(row), { store, profile, sourceId: row.source_id, provider: row.provider, existingId: row.id,
+      enrichmentStatus: row.enrichment_status, enrichmentError: row.enrichment_error,
+      candidate: { sourceId: row.source_id, company: row.company, provider: row.provider, boardUrl: board?.board_url as string | undefined } });
+  };
+  if (options.jobId) {
+    const row = store.db.prepare('SELECT * FROM jobs WHERE id=?').get(options.jobId);
+    if (row) { store.transaction(() => rescoreRow(row)); updated++; }
+  } else {
+    const batchSize = 250;
+    const outdated = options.outdatedOnly ? 'AND (scoring_version IS NOT ? OR profile_fingerprint IS NOT ?)' : '';
+    const version = options.outdatedOnly ? [SCORING_VERSION, profileFingerprint(profile)] : [];
+    const select = store.db.prepare(`SELECT * FROM jobs WHERE id>? ${outdated} ORDER BY id LIMIT ?`);
+    let after = '';
+    for (;;) {
+      const rows = store.transaction(() => {
+        const batch = select.all(after, ...version, batchSize);
+        for (const row of batch) rescoreRow(row);
+        return batch;
+      });
+      updated += rows.length;
+      if (rows.length < batchSize) break;
+      after = String(rows.at(-1)!.id);
+      await yieldToEventLoop();
+    }
+  }
+  if(!options.jobId && !options.outdatedOnly){
    const run='reevaluate-'+randomUUID();store.startRun(run,'reevaluation');
    try{
     const snapshots=store.db.prepare('SELECT d.* FROM job_decisions d WHERE d.id=(SELECT max(x.id) FROM job_decisions x WHERE x.canonical_url=d.canonical_url) AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.canonical_url=d.canonical_url)').all() as any[];
@@ -48,7 +77,7 @@ export async function enrichPendingJobs(options:{store?:Store;limit?:number;cont
     if(signal.aborted){cancelled++;return;}
     const prior=store.db.prepare('SELECT id FROM jobs WHERE canonical_url=?').get(job.url) as any;
     const processed=processJob(result.job,{store,profile,sourceId:candidate.sourceId,provider:candidate.provider??'browser',scanId:run,existingId:prior?.id,discoveryRunId:row.discovery_run_id,boardUrl:candidate.boardUrl,candidate,employerId:row.employer_id,enrichmentStatus:result.status,enrichmentError:result.error});
-    if(row.discovery_run_id)store.recordDiscoveryOutcome(row.discovery_run_id,processed.id,candidate,result.job.postedAt,{matchState:processed.decision.matchState});
+    if(row.discovery_run_id&&processed.id)store.recordDiscoveryOutcome(row.discovery_run_id,processed.id,candidate,processed.job.postedAt,{matchState:processed.decision.matchState});
     if(processed.id)store.recordEnrichment(processed.id,result.status,job.url,result.error,Date.now()-started);
     if(result.status==='unavailable'||result.status==='failed'&&result.retryable===false){store.finishQueuedEnrichment(row.id,'terminal',result.error);failed++;}
     else if(result.status==='failed'){store.finishQueuedEnrichment(row.id,'failed',result.error,result.retryAfterMs);failed++;}

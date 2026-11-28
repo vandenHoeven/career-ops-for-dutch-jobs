@@ -44,3 +44,29 @@ test("canonical URL owner wins when stored job identities converge", () => {
     assert.equal(refreshed.application.notes, "Keep this history");
   } finally { store.close(); }
 });
+
+test("full-text search combines fields, ranks title evidence, paginates and indexes description edits", () => {
+  const store = new Store(":memory:");
+  const job: JobPosting = {
+    id: "a", provider: "greenhouse", sourceId: "acme", company: "Mérieux", title: "Machine-Learning Engineer",
+    location: "Utrecht", url: "https://example.test/a", canonicalUrl: "https://example.test/a", workArrangement: "hybrid",
+    roleFamily: "machine-learning", matchEvidence: null, firstSeenAt: "2026-01-01", lastSeenAt: "2026-01-01", status: "active", raw: {},
+  };
+  const ids = (rows: unknown[]) => rows.map(row => (row as { id: string }).id);
+  try {
+    store.startRun("search");
+    store.upsertJob(job, "search-a", "search");
+    store.upsertJob({ ...job, id: "b", title: "Specialist", description: "Work on machine learning.",
+      canonicalUrl: "https://example.test/b", url: "https://example.test/b", firstSeenAt: "2026-01-02" }, "search-b", "search");
+    const q = "machine learning Merieux Utre";
+    assert.deepEqual(ids(store.jobs({ q })), ["a", "b"]);
+    assert.deepEqual(ids(store.jobs({ q, sort: "firstSeen" })), ["b", "a"]);
+    assert.deepEqual(ids(store.jobs({ q, limit: 1, offset: 1 })), ["b"]);
+    assert.equal(store.jobCount({ q }), 2);
+    assert.equal(store.jobCount({ q, location: "Amsterdam" }), 0);
+    assert.equal(store.jobCount({ q: 'machine learning : " ( Utrecht' }), 2);
+    store.db.prepare("UPDATE jobs SET description=? WHERE id='b'").run("Operations research and discrete event simulation");
+    assert.deepEqual(ids(store.jobs({ q })), ["a"]);
+    assert.deepEqual(ids(store.jobs({ q: "discrete event Utrecht" })), ["b"]);
+  } finally { store.close(); }
+});

@@ -1,6 +1,7 @@
 import type { FetchContext, RawJob } from './types.js';
 import { postingObjects, parsePublicPostings, plainText } from './posting-parser.js';
 import { HttpError } from './http.js';
+import { fetchLinkedInGuestDetail, linkedInGuestEnabled } from './linkedin-guest.js';
 export interface EnrichmentResult {job:RawJob;status:'complete'|'unavailable'|'failed'|'not-needed';error?:string;retryAfterMs?:number;retryable?:boolean}
 export function withEnrichmentSource(job:RawJob,source:{provider?:string;boardUrl?:string;apiUrl?:string}):RawJob {
   if(source.provider!=='workday'||!source.boardUrl||(job.raw as any)?._diegoDetailApi)return job;
@@ -13,6 +14,18 @@ export function withEnrichmentSource(job:RawJob,source:{provider?:string;boardUr
 export async function enrichJob(job:RawJob,context:FetchContext):Promise<EnrichmentResult>{
   if((job.description?.trim().length??0)>=160)return {job,status:'not-needed'};
   try{
+    const metadata = job.raw as { source?: string; externalId?: string } | undefined;
+    const guestId = metadata?.externalId ?? job.externalId;
+    if (metadata?.source === 'linkedin-guest' && guestId && /^\d+$/.test(guestId) && linkedInGuestEnabled()) {
+      try {
+        const detail = await fetchLinkedInGuestDetail(context, guestId);
+        if ((detail.description?.length ?? 0) >= 160) {
+          return { job: { ...job, description: detail.description, raw: { ...metadata, criteria: detail.criteria } }, status: 'complete' };
+        }
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.retryable) throw error;
+      }
+    }
     const detailApi=(job.raw as any)?._diegoDetailApi;
     if(typeof detailApi==='string'){
       const detail:any=await context.fetchJson(detailApi),info=detail?.jobPostingInfo;

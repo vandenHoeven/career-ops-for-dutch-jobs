@@ -9,7 +9,7 @@ import type {
 import { scoreLocation } from "./locations.js";
 import { phrase, jobSpecificText } from './text.js';
 
-export const SCORING_VERSION = "5";
+export const SCORING_VERSION = "6";
 const normalizeText = (value: string): string =>
   value
     .toLowerCase()
@@ -139,17 +139,19 @@ function freshness(postedAt?: string): {
   evidence: string[];
   explanation: string;
 } {
-  if (!postedAt || !Number.isFinite(Date.parse(postedAt)))
+  const now = Date.now();
+  const posted = postedAt ? Date.parse(postedAt) : NaN;
+  if (!postedAt || !Number.isFinite(posted) || posted > now)
     return {
-      awarded: 4,
+      awarded: 2,
       evidence: [],
-      explanation: "Publication date not supplied; neutral points awarded",
+      explanation: postedAt ? "Publication date is invalid or in the future" : "Publication date not supplied; neutral points awarded",
     };
   const days = Math.max(
     0,
-    Math.floor((Date.now() - Date.parse(postedAt)) / 86400000),
+    Math.floor((now - posted) / 86400000),
   );
-  const awarded = days <= 7 ? 10 : days <= 30 ? 8 : days <= 60 ? 5 : 2;
+  const awarded = days <= 7 ? 5 : days <= 30 ? 4 : days <= 60 ? 3 : 1;
   return {
     awarded,
     evidence: [postedAt, `${days} days old`],
@@ -173,7 +175,7 @@ export function scoreJob(
 } {
   const rejected = hardExclusion(job, profile);
   const text = normalizeText(
-    `${job.title} ${job.summary ?? ""} ${job.description ?? ""}`,
+    `${job.title} ${jobSpecificText(job.summary ?? "")} ${jobSpecificText(job.description ?? "")}`,
   );
   const seniority = detectedSeniority(job.title);
   const calculatedAt = new Date().toISOString(),
@@ -201,25 +203,23 @@ export function scoreJob(
     profile.preferredRoleFamilies ?? Object.keys(profile.roleFamilies);
   const acceptable = profile.acceptableRoleFamilies ?? [];
   const baseRolePoints = preferred.includes(job.roleFamily)
-    ? 30
+    ? 35
     : acceptable.includes(job.roleFamily)
-      ? 20
+      ? 25
       : 12;
+  const evidencePenalty = job.matchEvidence?.confirmedFit ? 2
+    : job.matchEvidence?.matchedFrom === "description" ? 8
+    : job.matchEvidence?.matchedFrom === "structured" ? 4 : 0;
   const rolePoints = Math.max(
     0,
-    baseRolePoints -
-      (job.matchEvidence?.matchedFrom === "description"
-        ? 8
-        : job.matchEvidence?.matchedFrom === "structured"
-          ? 4
-          : 0),
+    baseRolePoints - evidencePenalty,
   );
   components.push({
     key: "role",
     label: "Role family",
     awarded: rolePoints,
-    maximum: 30,
-    rule: "Preferred 30 · acceptable 20 · other matched 12 · structured evidence −4 · description evidence −8",
+    maximum: 35,
+    rule: "Preferred 35 · acceptable 25 · other 12 · corroborated evidence −2 · structured −4 · description −8",
     evidence: [job.roleFamily, job.matchEvidence?.matchedFrom ?? "title"],
     explanation: `${job.roleFamily} is ${preferred.includes(job.roleFamily) ? "preferred" : acceptable.includes(job.roleFamily) ? "acceptable" : "matched but not prioritized"}; evidence came from ${job.matchEvidence?.matchedFrom ?? "the title"}${baseRolePoints === rolePoints ? "" : `, reducing role points from ${baseRolePoints} to ${rolePoints}`}`,
   });
@@ -231,7 +231,7 @@ export function scoreJob(
   );
   let matchedWeight = 0;
   for (const skill of skills) {
-    if (text.includes(normalizeText(skill.term))) {
+    if (phrase(text, skill.term)) {
       matchedSkills.push(skill.term);
       matchedWeight += Math.max(0, skill.weight);
     } else missingSkills.push(skill.term);
@@ -317,8 +317,8 @@ export function scoreJob(
     key: "freshness",
     label: "Freshness",
     awarded: fresh.awarded,
-    maximum: 10,
-    rule: "≤7d 10 · ≤30d 8 · ≤60d 5 · older 2 · unknown 4",
+    maximum: 5,
+    rule: "≤7d 5 · ≤30d 4 · ≤60d 3 · older 1 · unknown 2",
     evidence: fresh.evidence,
     explanation: fresh.explanation,
   });

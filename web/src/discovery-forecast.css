@@ -1,0 +1,38 @@
+.forecast-status {
+  margin: 10px 0;
+}
+
+.forecast-dialog {
+  width: min(880px, calc(100% - 32px));
+  max-height: min(84dvh, 780px);
+  padding: clamp(16px, 3vw, 28px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--ink);
+  overflow: auto;
+}
+
+.forecast-dialog::backdrop { background: rgb(24 39 31 / 46%); }
+.forecast-dialog-header { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+.forecast-dialog-header h2 { margin: 0; }
+.section-heading .forecast-dialog p {
+  margin: 8px 0;
+  color: var(--ink);
+  font-size: 0.875rem;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  text-transform: none;
+}
+.forecast-dialog-header p, .forecast-dialog dt, .forecast-dialog small { color: var(--muted); }
+.forecast-dialog section { margin-top: 16px; border-top: 1px solid var(--line); }
+.forecast-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; }
+.forecast-inputs div { padding: 9px; border: 1px solid var(--line); border-radius: 6px; }
+.forecast-inputs dd { margin: 4px 0 0; font-weight: 650; }
+.forecast-source-table { overflow-x: auto; }
+.forecast-source-table table { min-width: 590px; width: 100%; }
+.forecast-source-table th, .forecast-source-table td { text-align: left; padding: 8px; vertical-align: top; }
+.forecast-source-table th[scope="row"] { text-transform: none; letter-spacing: normal; }
+.forecast-source-table small { display: block; margin-top: 3px; }
