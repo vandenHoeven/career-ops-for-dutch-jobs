@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Link,
   NavLink,
+  Navigate,
   Route,
   Routes,
   useLocation,
@@ -30,11 +31,12 @@ const navigation = [
   ["/jobs", "Jobs", "◇"],
   ["/applications", "Applications", "▤"],
   ["/employers", "Employers", "◉"],
-  ["/sources", "Sources", "◎"],
   ["/discovery", "Discovery", "↻"],
-  ["/analytics", "Analytics", "▥"],
+  ["/analytics", "Search performance", "▥"],
   ["/settings", "Settings", "⚙"],
 ];
+const newMatchFilters = { reviewState: "new", status: "active", locationAccess: "easy", matchState: "strong" };
+const newMatchesUrl = `/jobs?${new URLSearchParams({ view: "new", ...newMatchFilters })}`;
 function Shell({ children }: { children: ReactNode }) {
   return (
     <div className="shell dense-shell">
@@ -277,18 +279,23 @@ function JobTable({
 }
 
 function Jobs() {
-  const location=useLocation(),navigate=useNavigate(),params=new URLSearchParams(location.search),
-    q=params.get("q")??"",matchState=params.get("matchState")??"",role=params.get("roleFamily")??"",provider=params.get("provider")??"",work=params.get("workArrangement")??"",locationAccess=params.get("locationAccess")??"",sort=params.get("sort")??(q.trim()?"relevance":"score"),view=params.get("view")??"new",reviewStates=(params.get("reviewState")??"").split(",").filter(Boolean),applicationStages=(params.get("applicationStage")??"").split(",").filter(Boolean),size=params.get("size")??"50",page=Number(params.get("page")??0);
+  const location=useLocation(),navigate=useNavigate(),params=new URLSearchParams(location.search),view=params.get("view")??"new",newMatches=view==="new",
+    q=params.get("q")??"",matchState=params.get("matchState")??(newMatches?"strong":"eligible"),role=params.get("roleFamily")??"",provider=params.get("provider")??"",work=params.get("workArrangement")??"",locationAccess=params.get("locationAccess")??(newMatches?"easy":"all"),sort=params.get("sort")??(q.trim()?"relevance":"score"),reviewState=params.get("reviewState"),reviewStates=(reviewState??(newMatches?"new":"")).split(",").filter(value=>value!=="all"),applicationStages=(params.get("applicationStage")??"").split(",").filter(Boolean),size=params.get("size")??"50",page=Number(params.get("page")??0);
   const [selected,setSelected]=useState<Set<string>>(()=>new Set(JSON.parse(sessionStorage.getItem("jobs:selected")??"[]"))),[loaded,setLoaded]=useState(Number(sessionStorage.getItem("jobs:loaded")??50));
   const update=(values:Record<string,string>,keepPage=false)=>{const next=new URLSearchParams(location.search);Object.entries(values).forEach(([key,value])=>value?next.set(key,value):next.delete(key));if(!keepPage)next.delete("page");setSelected(new Set());setLoaded(50);navigate(`/jobs?${next}`)};
-  const viewDefaults:Record<string,Record<string,string>>={new:{reviewState:"new",applicationStage:"",status:"active"},saved:{reviewState:"",applicationStage:"saved,preparing",status:""},submitted:{reviewState:"",applicationStage:"applied,screening,interview,second_interview,assessment,offer,hired",status:""},declined:{reviewState:"declined",applicationStage:"",status:""},active:{reviewState:"new,reviewed",applicationStage:"",status:"active"},expired:{reviewState:"",applicationStage:"",status:"expired"}};
+  const viewDefaults:Record<string,Record<string,string>>={new:{reviewState:"new",applicationStage:"",status:"active",locationAccess:"easy",matchState:"strong"},saved:{reviewState:"",applicationStage:"saved,preparing",status:""},submitted:{reviewState:"",applicationStage:"applied,screening,interview,second_interview,assessment,offer,hired",status:""},declined:{reviewState:"declined",applicationStage:"",status:""},active:{reviewState:"new,reviewed",applicationStage:"",status:"active"},expired:{reviewState:"",applicationStage:"",status:"expired"}};
   const chooseView=(name:string)=>{const next=new URLSearchParams();next.set("view",name);Object.entries(viewDefaults[name]).forEach(([k,v])=>v&&next.set(k,v));next.set("size",size);navigate(`/jobs?${next}`);setSelected(new Set());setLoaded(50)};
   const limit=size==="continuous"?loaded:Number(size),offset=size==="continuous"?0:page*limit;
-  const query=new URLSearchParams(location.search);query.delete("view");query.delete("size");query.delete("page");query.set("matchState",matchState||"all");query.set("eligibility",["excluded","all"].includes(matchState)?"all":"eligible");query.set("limit",String(limit));query.set("offset",String(offset));
+  const query=new URLSearchParams(location.search);query.delete("view");query.delete("size");query.delete("page");
+  if(newMatches&&!query.has("status"))query.set("status","active");
+  if(locationAccess==="all")query.delete("locationAccess");else query.set("locationAccess",locationAccess);
+  if(reviewState===null&&newMatches)query.set("reviewState","new");else if(reviewState==="all")query.delete("reviewState");
+  query.set("matchState",["", "eligible"].includes(matchState)?"all":matchState);query.set("eligibility",["excluded","all"].includes(matchState)?"all":"eligible");query.set("limit",String(limit));query.set("offset",String(offset));
   const state=useData<any>(`/api/v1/jobs?${query}`);
   useEffect(()=>{sessionStorage.setItem("jobs:selected",JSON.stringify([...selected]));sessionStorage.setItem("jobs:loaded",String(loaded))},[selected,loaded]);
   useEffect(()=>{if(state.loading)return;const saved=Number(sessionStorage.getItem(`jobs:scroll:${location.search}`)??0),focused=sessionStorage.getItem("jobs:focus");if(!navigator.userAgent.includes("jsdom"))requestAnimationFrame(()=>{scrollTo(0,saved);if(focused)(document.querySelector(`[data-job-id="${focused}"]`) as HTMLElement|null)?.focus({preventScroll:true})});return()=>sessionStorage.setItem(`jobs:scroll:${location.search}`,String(scrollY))},[location.search,state.loading]);
   const toggle=(key:string,value:string,current:string[])=>update({[key]:current.includes(value)?current.filter(x=>x!==value).join(","):[...current,value].join(",")});
+  const toggleReview=(value:string)=>{const next=reviewStates.includes(value)?reviewStates.filter(item=>item!==value):[...reviewStates,value];update({reviewState:next.join(",")||"all"})};
   const bulk=async(action:string)=>{if(!selected.size)return;const rows=(state.data?.items??[]).filter((row:Job)=>selected.has(row.id));if(["declined","archived"].includes(action)&&rows.some((row:Job)=>row.application_stage&&!['saved','preparing'].includes(row.application_stage))){alert("Submitted applications must be Withdrawn from Applications; they cannot be declined or archived.");return}if(selected.size>1&&!confirm(`${action} ${selected.size} jobs?`))return;await Promise.all([...selected].map(id=>action==="save"?api(`/api/v1/jobs/${id}/application`,{method:"PUT",body:JSON.stringify({stage:"saved"})}):api(`/api/v1/jobs/${id}/review`,{method:"PATCH",body:JSON.stringify({state:action})})));setSelected(new Set());state.reload()};
   return (
     <Page
@@ -301,7 +308,7 @@ function Jobs() {
       }
     >
       <div className="quick-views">{Object.entries({new:"New matches",saved:"Saved / preparing",submitted:"Submitted",declined:"Declined",active:"Active",expired:"Expired"}).map(([key,label])=><button className={view===key?"active":""} key={key} onClick={()=>chooseView(key)}>{label}</button>)}</div>
-      <div className="location-focus" aria-label="Location accessibility"><span>From Den Bosch</span>{[['','All'],['easy','Easy'],['medium','Medium'],['hard','Hard'],['remote','Remote'],['unknown','Unknown']].map(([value,label])=><button key={label} className={locationAccess===value?"active":""} onClick={()=>update({locationAccess:value})}>{label}</button>)}</div>
+      <div className="location-focus" aria-label="Location accessibility"><span>From Den Bosch</span>{[['all','All'],['easy','Easy'],['medium','Medium'],['hard','Hard'],['remote','Remote'],['unknown','Unknown']].map(([value,label])=><button key={label} className={locationAccess===value?"active":""} onClick={()=>update({locationAccess:value})}>{label}</button>)}</div>
       <div className="jobs-toolbar filter-grid">
         <input
           aria-label="Search"
@@ -311,7 +318,7 @@ function Jobs() {
         <select
           value={matchState} onChange={e=>update({matchState:e.target.value})}
         >
-          <option value="">Strong + possible</option><option value="strong">Strong matches</option><option value="possible">Possible matches</option>
+          <option value="eligible">Strong + possible</option><option value="strong">Strong matches</option><option value="possible">Possible matches</option>
           <option value="excluded">Excluded jobs</option>
           <option value="all">All jobs</option>
         </select>
@@ -351,7 +358,7 @@ function Jobs() {
           <option value="firstSeen">First seen ↓</option>
           <option value="company">Company A–Z</option>
         </select>
-        <details className="multi-filter"><summary>Review state ({reviewStates.length||"all"})</summary>{["new","reviewed","declined","archived"].map(value=><label key={value}><input type="checkbox" checked={reviewStates.includes(value)} onChange={()=>toggle("reviewState",value,reviewStates)}/>{value}</label>)}</details>
+        <details className="multi-filter"><summary>Review state ({reviewStates.length||"all"})</summary>{["new","reviewed","declined","archived"].map(value=><label key={value}><input type="checkbox" checked={reviewStates.includes(value)} onChange={()=>toggleReview(value)}/>{value}</label>)}</details>
         <details className="multi-filter"><summary>Application ({applicationStages.length||"all"})</summary>{applicationStageMeta.map(stage=><label key={stage.value}><input type="checkbox" checked={applicationStages.includes(stage.value)} onChange={()=>toggle("applicationStage",stage.value,applicationStages)}/>{stage.label}</label>)}</details>
         <select aria-label="Rows per page" value={size} onChange={e=>update({size:e.target.value})}><option>25</option><option>50</option><option>100</option><option>250</option><option value="continuous">Continuous scroll</option></select>
       </div>
@@ -765,7 +772,7 @@ function Overview() {
         <JobTable items={d.recentJobs} compact />
       </section>
       <div className="inbox-grid">
-        <Inbox title="Needs review" eyebrow="Decide next" items={d.sections.needsReview} href="/jobs?view=new&reviewState=new&status=active" empty="No new matches need a decision."/>
+        <Inbox title="Needs review" eyebrow="Decide next" items={d.sections.needsReview} href={newMatchesUrl} empty="No new strong matches within easy reach of Den Bosch need a decision."/>
         <Inbox title="Saved / preparing" eyebrow="Finish applications" items={d.sections.saved} href="/jobs?view=saved&applicationStage=saved,preparing" empty="Nothing is waiting to be submitted."/>
         <Inbox title="Follow-ups due" eyebrow="Act today" items={d.sections.followUps} href="/applications" empty="No follow-ups are overdue."/>
         <Inbox title="Recently applied" eyebrow="Track progress" items={d.sections.recentlyApplied} href="/applications" empty="No active submitted applications yet."/>
@@ -1055,6 +1062,193 @@ export function countdownSeconds(deadlineAt:string|undefined,fallback:number,now
   const deadline=deadlineAt?Date.parse(deadlineAt):Number.NaN;
   return Number.isFinite(deadline)?Math.max(0,Math.ceil((deadline-now)/1000)):Math.max(0,Math.ceil(fallback));
 }
+type PerformanceRun = {
+  id: string;
+  started_at: string;
+  status: string;
+  display_status?: string;
+  time_budget_ms?: number;
+  duration_ms?: number;
+  useful_match_count?: number;
+  new_strong_count?: number;
+  error_count?: number;
+  metrics_version?: number;
+};
+
+const sourceHealthUrl = (runId?: string) =>
+  `/discovery?${new URLSearchParams(runId ? { tab: "sources", run: runId } : { tab: "sources" })}`;
+
+function SearchPerformance() {
+  const history = useData<{ items: PerformanceRun[] }>("/api/v1/discovery/runs");
+  const queue = useData<{ total: number }>(
+    `/api/v1/jobs?${new URLSearchParams({ ...newMatchFilters, eligibility: "eligible", limit: "1" })}`,
+  );
+  const runs = (history.data?.items ?? [])
+    .filter((run) => run.status === "completed" && (run.time_budget_ms ?? 0) > 0)
+    .slice(0, 10);
+
+  return <Page eyebrow="Discovery results" title="Search performance">
+    <section className="evidence-section">
+      <div className="section-heading">
+        <div>
+          <h2>Ready to review</h2>
+          <span>New strong matches with an easy commute from Den Bosch</span>
+        </div>
+        <Link to={newMatchesUrl}>Open Jobs</Link>
+      </div>
+      {queue.loading ? <Loading /> : queue.error ? <p role="alert">{queue.error}</p>
+        : <p><strong>{queue.data?.total}</strong> jobs</p>}
+    </section>
+    <section className="evidence-section">
+      <div className="section-heading">
+        <h2>Recent discovery runs</h2>
+        <Link to={sourceHealthUrl()}>Source health</Link>
+      </div>
+      <p>Latest 10 completed timed runs. Fresh matches were posted within seven days of discovery.</p>
+      {history.loading ? <Loading /> : history.error ? <p role="alert">{history.error}</p> : runs.length ? (
+        <div className="data-table-wrap"><table>
+          <thead><tr><th>Started</th><th>Selected time</th><th>Fresh strong</th><th>Strong total</th><th>Fresh strong / min</th><th>Source breakdown</th></tr></thead>
+          <tbody>{runs.map((run) => {
+            const minutes = (run.duration_ms ?? 0) / 60_000;
+            const rate = minutes > 0 && run.useful_match_count != null
+              ? (run.useful_match_count / minutes).toFixed(2) : "Unavailable";
+            return <tr key={run.id}>
+              <td>{new Date(run.started_at).toLocaleString()}</td>
+              <td>{run.time_budget_ms! / 60_000} min</td>
+              <td>{run.useful_match_count ?? "Unavailable"}</td>
+              <td>{run.new_strong_count ?? "Unavailable"}</td>
+              <td>{rate}</td>
+              <td><Link to={sourceHealthUrl(run.id)}>Inspect sources</Link></td>
+            </tr>;
+          })}</tbody>
+        </table></div>
+      ) : <div className="dense-empty">Complete a timed discovery run to see its results here.</div>}
+      <small>Matches per minute uses the recorded elapsed run time.</small>
+    </section>
+  </Page>;
+}
+
+type RunSource = {
+  source_id: string;
+  label?: string;
+  returned_count?: number;
+  duplicate_count?: number;
+  processed_candidates?: number;
+  processed_count?: number;
+  useful_match_count?: number;
+  errors?: number;
+  pull_errors?: number;
+  collection_errors?: number;
+};
+type RunTraceSignal = {
+  sequence: number;
+  source_id?: string;
+  event_type: string;
+  level: string;
+  message: string;
+  metadata?: { reason?: string };
+};
+
+function RecordedSourceSignals({ path }: { path: string }) {
+  const [evidence, setEvidence] = useState<{ items: RunTraceSignal[]; dropped: number; error?: string }>();
+  useEffect(() => {
+    let live = true;
+    async function load() {
+      const signals: RunTraceSignal[] = [];
+      let after = 0;
+      while (live) {
+        const page = await api<{ items: RunTraceSignal[]; nextAfter: number; droppedCount: number }>(
+          `${path}?limit=500&after=${after}`,
+        );
+        signals.push(...page.items.filter((event) =>
+          event.level === "error" || (event.event_type === "adaptive-source-exhausted" && event.metadata?.reason === "cooling-down"),
+        ));
+        if (page.items.length < 500 || page.nextAfter <= after) {
+          if (live) setEvidence({ items: signals, dropped: page.droppedCount });
+          return;
+        }
+        after = page.nextAfter;
+      }
+    }
+    void load().catch((error: Error) => {
+      if (live) setEvidence({ items: [], dropped: 0, error: error.message });
+    });
+    return () => { live = false; };
+  }, [path]);
+  if (!evidence) return <p>Loading recorded cooldowns and errors…</p>;
+  if (evidence.error) return <p role="alert">Run trace unavailable. {evidence.error}</p>;
+  return <div>
+    {evidence.items.length ? <details open>
+      <summary>Recorded cooldowns and errors ({evidence.items.length})</summary>
+      <ul>{evidence.items.map((event) => <li key={event.sequence}>{event.message}</li>)}</ul>
+    </details> : <p>No cooldowns or errors appear in the available run trace.</p>}
+    {evidence.dropped > 0 && <p>{evidence.dropped} trace events were dropped. Some source activity may be missing.</p>}
+  </div>;
+}
+
+function DiscoverySourceHealth() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const requestedId = new URLSearchParams(location.search).get("run");
+  const history = useData<{ items: PerformanceRun[] }>("/api/v1/discovery/runs");
+  const finished = (history.data?.items ?? []).filter((run) => run.status !== "running");
+  const runId = requestedId ?? finished[0]?.id;
+  const detailPath = runId ? `/api/v1/discovery/runs/${encodeURIComponent(runId)}` : undefined;
+  const detail = useData<PerformanceRun & { sources?: RunSource[] }>(detailPath);
+  const run = detail.data?.id === runId ? detail.data : undefined;
+
+  return <Page eyebrow="Discovery" title="Source health">
+    <section className="evidence-section">
+      <div className="section-heading">
+        <h2>Run breakdown</h2>
+        {finished.length > 0 && <label>Finished run{" "}
+          <select value={runId} onChange={(event) => navigate(sourceHealthUrl(event.target.value))}>
+            {requestedId && !finished.some((item) => item.id === requestedId) && <option value={requestedId}>Linked run</option>}
+            {finished.map((item) => <option key={item.id} value={item.id}>
+              {new Date(item.started_at).toLocaleString()} · {item.display_status ?? item.status}
+            </option>)}
+          </select>
+        </label>}
+      </div>
+      {!runId ? (history.loading ? <Loading /> : history.error
+        ? <p role="alert">{history.error}</p> : <p>Finish a discovery run to see what its sources returned.</p>)
+        : detail.error ? <p role="alert">Run breakdown unavailable. {detail.error}</p>
+        : detail.loading || !run ? <Loading /> : <>
+          <p>{run.display_status ?? run.status} · {run.error_count ?? "Unavailable"} recorded run errors</p>
+          {run.time_budget_ms && (run.metrics_version ?? 1) < 2
+            ? <p className="forecast-warning">This run used legacy duplicate counting, which may include queue-position collisions.</p> : null}
+          {run.sources?.length ? <div className="data-table-wrap"><table>
+            <thead><tr><th>Source</th><th>Returned</th><th>Duplicates</th><th>Processed</th><th>Fresh strong</th><th>Errors</th></tr></thead>
+            <tbody>{run.sources.map((source) => <tr key={source.source_id}>
+              <td><Link to={`/sources/${encodeURIComponent(source.source_id)}`} state={{ from: sourceHealthUrl(run.id) }}>{source.label ?? source.source_id}</Link></td>
+              <td>{source.returned_count ?? "Unavailable"}</td>
+              <td>{source.duplicate_count ?? "Unavailable"}</td>
+              <td>{source.processed_candidates ?? source.processed_count ?? "Unavailable"}</td>
+              <td>{source.useful_match_count ?? "Unavailable"}</td>
+              <td>{source.pull_errors != null && source.collection_errors != null
+                ? `${source.pull_errors} search · ${source.collection_errors} collection`
+                : source.errors ?? "Unavailable"}</td>
+            </tr>)}</tbody>
+          </table></div> : <p>No per-source totals are available for this run.</p>}
+          {detailPath && <RecordedSourceSignals key={detailPath} path={`${detailPath}/trace`} />}
+        </>}
+    </section>
+    <SourcesPage />
+  </Page>;
+}
+
+function DiscoveryWorkspace() {
+  const location = useLocation();
+  const showSources = new URLSearchParams(location.search).get("tab") === "sources";
+  return <>
+    <nav className="discovery-tabs segmented" aria-label="Discovery views">
+      <Link to="/discovery" aria-current={showSources ? undefined : "page"}>Run discovery</Link>
+      <Link to={sourceHealthUrl()} aria-current={showSources ? "page" : undefined}>Source health</Link>
+    </nav>
+    {showSources ? <DiscoverySourceHealth /> : <Discovery />}
+  </>;
+}
+
 function Discovery(){
   const [durationMinutes,setDurationMinutes]=useState<number>(10),[starting,setStarting]=useState(false),[startError,setStartError]=useState<string>(),[enrichmentStarting,setEnrichmentStarting]=useState(false),[enrichmentMessage,setEnrichmentMessage]=useState<string>(),[manualUrl,setManualUrl]=useState(""),[manualLoading,setManualLoading]=useState(false),[manualError,setManualError]=useState<string>(),[manualResult,setManualResult]=useState<any>(),[clockNow,setClockNow]=useState(Date.now());
   const {activeRun,announceStarted}=useDiscoveryStatus(),active=activeRun?.id,lastActiveId=useRef<string|undefined>(undefined);
@@ -1158,11 +1352,7 @@ export default function AppV2() {
       />
       <Route
         path="/sources"
-        element={
-          <Shell>
-            <SourcesPage />
-          </Shell>
-        }
+        element={<Navigate to="/discovery?tab=sources" replace />}
       />
       <Route
         path="/sources/:id"
@@ -1176,10 +1366,11 @@ export default function AppV2() {
         path="/discovery"
         element={
           <Shell>
-            <Discovery />
+            <DiscoveryWorkspace />
           </Shell>
         }
       />
+      <Route path="/analytics" element={<Shell><SearchPerformance /></Shell>} />
       <Route
         path="/settings"
         element={

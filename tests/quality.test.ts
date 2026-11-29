@@ -77,7 +77,7 @@ test("a corroborated description can outrank a weaker exact title and survive a 
     assert.equal(confirmed.decision.roleFamily, "ai-engineer");
     assert.equal(exact.decision.matchState, "strong");
     assert.deepEqual(ids(store.jobs()), [confirmed.id, exact.id, uncertain.id]);
-    assert.deepEqual(ids((store.overview() as any).sections.needsReview), [confirmed.id, exact.id, uncertain.id]);
+    assert.deepEqual(ids((store.overview() as any).sections.needsReview), [exact.id]);
 
     const refreshed = processJob(job, { ...options, enrichmentStatus: "pending", candidate: { sourceId: "test", company: job.company } });
     assert.equal(refreshed.id, confirmed.id);

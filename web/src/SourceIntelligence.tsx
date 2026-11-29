@@ -1,6 +1,6 @@
 import { CollectionCoverage } from './CoverageTools';
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import { api, date } from "./api";
 import "./source-intelligence.css";
 
@@ -87,10 +87,9 @@ const percent = (a: number, b: number) =>
   b ? `${Math.round((a * 1000) / b) / 10}%` : "—";
 
 export function SourcesPage() {
-  const [type, setType] = useState<"discovery" | "provider">("discovery"),
-    [window, setWindow] = useState<"30d" | "lifetime">("30d"),
+  const [window, setWindow] = useState<"30d" | "lifetime">("30d"),
     performance = useData<any>(
-      `/api/v1/source-performance?type=${type}&window=${window}`,
+      `/api/v1/source-performance?type=discovery&window=${window}`,
     ),
     benchmark = useData<any>("/api/v1/coverage/benchmark"),
     overlap = useData<OverlapResponse>(
@@ -117,8 +116,7 @@ export function SourcesPage() {
     <>
       <header className="page-head dense-head">
         <div>
-          <p>Coverage evidence</p>
-          <h1>Sources</h1>
+          <h2>Compare sources over time</h2>
         </div>
         <div className="segmented">
           <button
@@ -135,252 +133,230 @@ export function SourcesPage() {
           </button>
         </div>
       </header>
-      <div className="source-tabs">
-        <button
-          className={type === "discovery" ? "active" : ""}
-          onClick={() => setType("discovery")}
-        >
-          Discovery sources
-        </button>
-        <button
-          className={type === "provider" ? "active" : ""}
-          onClick={() => setType("provider")}
-        >
-          ATS providers
-        </button>
-      </div>
-      <p className="coverage-note">
-        Dimensions are shown independently. This dashboard does not claim one
-        overall source grade or total Dutch-market completeness.
-      </p>
-      <CollectionCoverage/>
       {performance.loading ? (
         <div className="dense-empty">Calculating source evidence…</div>
       ) : performance.error ? (
         <div className="error">{performance.error}</div>
       ) : (
         <div className="data-table-wrap source-wrap">
-          {type === "discovery" ? (
-            <table className="source-table">
-              <thead>
-                <tr>
-                  <th>Source</th>
-                  <th>Rotation</th>
-                  <th>Attempts</th>
-                  <th>Record validity</th>
-                  <th>NL employer yield</th>
-                  <th>NL vacancies</th>
-                  <th>Profile matches</th>
-                  <th>Unique contribution</th>
-                  <th>Operational health</th>
-                  <th>Freshness</th>
+          <table className="source-table source-comparison">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Attempts</th>
+                <th>NL vacancies observed</th>
+                <th>Profile matches</th>
+                <th>Operational failures</th>
+                <th>Last recorded success</th>
+              </tr>
+            </thead>
+            <tbody>
+              {performance.data.items.map((r: any) => (
+                <tr key={r.id}>
+                  <td>
+                    <Link to={`/sources/${encodeURIComponent(r.id)}`}>
+                      {r.label || r.id}
+                    </Link>
+                  </td>
+                  <td>{r.attempts}</td>
+                  <td>{r.nl_vacancies}</td>
+                  <td>{r.profile_matches}</td>
+                  <td>
+                    {r.attempts ? r.operational_failures : "No attempts"}
+                  </td>
+                  <td>
+                    {date(r.last_success_at)}
+                    {r.last_error && <small>{r.last_error}</small>}
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {performance.data.items.map((r: any) => (
-                  <tr key={r.id}>
-                    <td>
-                      <Link to={`/sources/${encodeURIComponent(r.id)}`}>
-                        {r.label || r.id}
-                      </Link>
-                      <small>{r.license || r.kind || "internal"}</small>
-                    </td>
-                    <td>
-                      {r.cycle_percent == null
-                        ? "Not cyclical"
-                        : `${r.cycle_percent}%`}
-                      <small>
-                        {r.cursor ?? 0} / {r.total_items ?? "?"}
-                      </small>
-                    </td>
-                    <td>{r.attempts}</td>
-                    <td>
-                      {percent(r.valid_records, r.attempts)}
-                      <small>{r.missing_boards} missing boards</small>
-                    </td>
-                    <td>{percent(r.nl_candidates, r.attempts)}</td>
-                    <td>{r.nl_vacancies}</td>
-                    <td>{r.profile_matches}</td>
-                    <td>
-                      {r.unique_vacancies}
-                      <small>{r.employers_contributed} employers</small>
-                    </td>
-                    <td>
-                      {percent(r.reliable_attempts, r.attempts)}
-                      <small>
-                        {r.operational_failures} operational failures
-                      </small>
-                    </td>
-                    <td>
-                      {date(r.last_success_at)}
-                      <small>{r.last_error || "No current error"}</small>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <table className="source-table">
-              <thead>
-                <tr>
-                  <th>Provider</th>
-                  <th>Boards</th>
-                  <th>Fetch reliability</th>
-                  <th>Fetched</th>
-                  <th>NL eligible</th>
-                  <th>Profile matches</th>
-                  <th>Description</th>
-                  <th>Posted date</th>
-                  <th>External ID</th>
-                  <th>URLs</th>
-                  <th>Latency</th>
-                </tr>
-              </thead>
-              <tbody>
-                {performance.data.items.map((r: any) => (
-                  <tr key={r.id}>
-                    <td>
-                      <Link to={`/sources/${encodeURIComponent(r.id)}`}>
-                        {r.id}
-                      </Link>
-                    </td>
-                    <td>
-                      {r.healthy_boards}/{r.boards}
-                      <small>healthy</small>
-                    </td>
-                    <td>
-                      {percent(r.reliable_attempts, r.attempts)}
-                      <small>{r.operational_failures} failures</small>
-                    </td>
-                    <td>{r.fetched_vacancies}</td>
-                    <td>{percent(r.nl_vacancies, r.fetched_vacancies)}</td>
-                    <td>{r.profile_matches}</td>
-                    <td>{r.description_percent ?? "—"}%</td>
-                    <td>{r.posted_date_percent ?? "—"}%</td>
-                    <td>{r.external_id_percent ?? "—"}%</td>
-                    <td>{r.url_percent ?? "—"}%</td>
-                    <td>{Math.round(r.avg_duration_ms)} ms</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+              ))}
+            </tbody>
+          </table>
+          {!performance.data.items.length && <p>No source performance records for this view.</p>}
         </div>
       )}
-      <section className="evidence-section">
-        <div className="section-heading">
-          <div>
-            <p>Representative panel</p>
-            <h2>Dutch coverage indicators</h2>
+      <ProviderCoverage window={window} />
+      <details className="source-diagnostics">
+        <summary>Coverage, collection, and overlap</summary>
+        <CollectionCoverage />
+        <section className="evidence-section">
+          <div className="section-heading">
+            <div>
+              <p>Representative panel</p>
+              <h2>Dutch coverage indicators</h2>
+            </div>
+            <span className="version">{benchmark.data?.version}</span>
           </div>
-          <span className="version">{benchmark.data?.version}</span>
-        </div>
-        {benchmark.loading ? (
-          <div className="dense-empty">Loading benchmark…</div>
-        ) : (
-          benchmark.data && (
-            <>
-              <p className="coverage-note strong">{benchmark.data.label}</p><div className="coverage-reasons">{Object.entries(benchmark.data.states??{}).map(([state,count])=><span key={state}>{state.replaceAll("-"," ")}: <strong>{String(count)}</strong></span>)}</div>
-              <div className="intel-summary">
-                <article>
-                  <span>Panel employers</span>
-                  <strong>{benchmark.data.total}</strong>
-                </article>
-                <article>
-                  <span>Board discovered</span>
-                  <strong>{benchmark.data.matched}</strong>
-                </article>
-                <article>
-                  <span>Checked in 30d</span>
-                  <strong>{benchmark.data.checked30d}</strong>
-                </article>
-                <article>
-                  <span>Hiring signal in 30d</span>
-                  <strong>{benchmark.data.hiringSignals30d}</strong>
-                </article>
-              </div>
-              <div className="gap-grid">
-                <Gap title="Regions" rows={benchmark.data.byRegion} />
-                <Gap title="Sectors" rows={benchmark.data.bySector} />
-                <Gap title="Employer size" rows={benchmark.data.bySize} />
-                <Gap title="Ownership" rows={benchmark.data.byOwnership} />
-              </div>
-            </>
-          )
-        )}
-      </section>
-      <section className="evidence-section">
-        <div className="section-heading">
-          <div>
-            <p>Cross-source evidence</p>
-            <h2>High-yield job boards</h2>
-          </div>
-        </div>
-        <p className="coverage-note">
-          Distinct vacancies observed from the main job boards and the strongest
-          additional sources in the selected time range.
-        </p>
-        {overlap.loading ? (
-          <div className="dense-empty">Loading cross-source evidence…</div>
-        ) : overlap.error ? (
-          <div className="error">{overlap.error}</div>
-        ) : highlightedSources.length ? (
-          <>
-            <div className="source-evidence-grid">
-              {highlightedSources.map((source) => {
-                const strongestOverlap = source.overlaps[0];
-                return (
-                  <article key={source.id}>
-                    <span>{sourceLabel(source.id)}</span>
-                    <strong>{source.totalVacancies}</strong>
-                    <b>distinct vacancies</b>
-                    <small>
-                      {source.uniqueVacancies} unique · {source.sharedVacancies}{" "}
-                      shared
-                    </small>
-                    {strongestOverlap && (
-                      <small>
-                        Most overlap: {sourceLabel(strongestOverlap.sourceId)} ({strongestOverlap.intersection})
-                      </small>
-                    )}
+          {benchmark.loading ? (
+            <div className="dense-empty">Loading benchmark…</div>
+          ) : benchmark.error ? (
+            <p role="alert">{benchmark.error}</p>
+          ) : (
+            benchmark.data && (
+              <>
+                <p className="coverage-note strong">{benchmark.data.label}</p><div className="coverage-reasons">{Object.entries(benchmark.data.states??{}).map(([state,count])=><span key={state}>{state.replaceAll("-"," ")}: <strong>{String(count)}</strong></span>)}</div>
+                <div className="intel-summary">
+                  <article>
+                    <span>Panel employers</span>
+                    <strong>{benchmark.data.total}</strong>
                   </article>
-                );
-              })}
+                  <article>
+                    <span>Board discovered</span>
+                    <strong>{benchmark.data.matched}</strong>
+                  </article>
+                  <article>
+                    <span>Checked in 30d</span>
+                    <strong>{benchmark.data.checked30d}</strong>
+                  </article>
+                  <article>
+                    <span>Hiring signal in 30d</span>
+                    <strong>{benchmark.data.hiringSignals30d}</strong>
+                  </article>
+                </div>
+                <div className="gap-grid">
+                  <Gap title="Regions" rows={benchmark.data.byRegion} />
+                  <Gap title="Sectors" rows={benchmark.data.bySector} />
+                  <Gap title="Employer size" rows={benchmark.data.bySize} />
+                  <Gap title="Ownership" rows={benchmark.data.byOwnership} />
+                </div>
+              </>
+            )
+          )}
+        </section>
+        <section className="evidence-section">
+          <div className="section-heading">
+            <div>
+              <p>Cross-source evidence</p>
+              <h2>High-yield job boards</h2>
             </div>
-            <div className="section-heading overlap-heading">
-              <div>
-                <p>Observed overlap</p>
-                <h3>Shared vacancy pairs</h3>
-              </div>
-            </div>
-            {highlightedPairs.length ? (
-              <div className="overlap-list">
-                {highlightedPairs.map((pair) => (
-                  <div key={`${pair.sourceA}-${pair.sourceB}`}>
-                    <strong>
-                      {sourceLabel(pair.sourceA)} ↔ {sourceLabel(pair.sourceB)}
-                    </strong>
-                    <span>
-                      {pair.intersection} shared · {pair.jaccard}% Jaccard
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="dense-empty compact-empty">
-                No shared vacancies have been observed between these highlighted
-                sources yet.
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="dense-empty">
-            No source vacancy observations are available for this time range.
           </div>
-        )}
-      </section>
+          <p className="coverage-note">
+            Distinct vacancies observed from the main job boards and the strongest
+            additional sources in the selected time range.
+          </p>
+          {overlap.loading ? (
+            <div className="dense-empty">Loading cross-source evidence…</div>
+          ) : overlap.error ? (
+            <div className="error">{overlap.error}</div>
+          ) : highlightedSources.length ? (
+            <>
+              <div className="source-evidence-grid">
+                {highlightedSources.map((source) => {
+                  const strongestOverlap = source.overlaps[0];
+                  return (
+                    <article key={source.id}>
+                      <span>{sourceLabel(source.id)}</span>
+                      <strong>{source.totalVacancies}</strong>
+                      <b>distinct vacancies</b>
+                      <small>
+                        {source.uniqueVacancies} unique · {source.sharedVacancies}{" "}
+                        shared
+                      </small>
+                      {strongestOverlap && (
+                        <small>
+                          Most overlap: {sourceLabel(strongestOverlap.sourceId)} ({strongestOverlap.intersection})
+                        </small>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+              <div className="section-heading overlap-heading">
+                <div>
+                  <p>Observed overlap</p>
+                  <h3>Shared vacancy pairs</h3>
+                </div>
+              </div>
+              {highlightedPairs.length ? (
+                <div className="overlap-list">
+                  {highlightedPairs.map((pair) => (
+                    <div key={`${pair.sourceA}-${pair.sourceB}`}>
+                      <strong>
+                        {sourceLabel(pair.sourceA)} ↔ {sourceLabel(pair.sourceB)}
+                      </strong>
+                      <span>
+                        {pair.intersection} shared · {pair.jaccard}% Jaccard
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="dense-empty compact-empty">
+                  No shared vacancies have been observed between these highlighted
+                  sources yet.
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="dense-empty">
+              No source vacancy observations are available for this time range.
+            </div>
+          )}
+        </section>
+      </details>
     </>
   );
+}
+function ProviderCoverage({ window }: { window: "30d" | "lifetime" }) {
+  const [open, setOpen] = useState(false);
+  return <details className="source-diagnostics" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Provider coverage and reliability</summary>
+    {open && <ProviderTable window={window} />}
+  </details>;
+}
+
+function ProviderTable({ window }: { window: "30d" | "lifetime" }) {
+  const performance = useData<{ items: any[] }>(`/api/v1/source-performance?type=provider&window=${window}`);
+  if (performance.loading) return <p>Loading provider evidence…</p>;
+  if (performance.error) return <p role="alert">{performance.error}</p>;
+  if (!performance.data?.items.length) return <p>No provider evidence is available for this period.</p>;
+
+  return <div className="data-table-wrap source-wrap">
+    <table className="source-table">
+      <thead>
+        <tr>
+          <th>Provider</th>
+          <th>Boards</th>
+          <th>Fetch reliability</th>
+          <th>Fetched</th>
+          <th>NL eligible</th>
+          <th>Profile matches</th>
+          <th>Description</th>
+          <th>Posted date</th>
+          <th>External ID</th>
+          <th>URLs</th>
+          <th>Latency</th>
+        </tr>
+      </thead>
+      <tbody>
+        {performance.data.items.map((r: any) => (
+          <tr key={r.id}>
+            <td>
+              <Link to={`/sources/${encodeURIComponent(r.id)}`}>
+                {r.id}
+              </Link>
+            </td>
+            <td>
+              {r.healthy_boards}/{r.boards}
+              <small>healthy</small>
+            </td>
+            <td>
+              {percent(r.reliable_attempts, r.attempts)}
+              <small>{r.operational_failures} failures</small>
+            </td>
+            <td>{r.fetched_vacancies}</td>
+            <td>{percent(r.nl_vacancies, r.fetched_vacancies)}</td>
+            <td>{r.profile_matches}</td>
+            <td>{r.description_percent ?? "—"}%</td>
+            <td>{r.posted_date_percent ?? "—"}%</td>
+            <td>{r.external_id_percent ?? "—"}%</td>
+            <td>{r.url_percent ?? "—"}%</td>
+            <td>{Math.round(r.avg_duration_ms)} ms</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>;
 }
 function Gap({ title, rows }: { title: string; rows: any[] }) {
   return (
@@ -406,7 +382,7 @@ function Gap({ title, rows }: { title: string; rows: any[] }) {
 }
 
 export function SourceDetail() {
-  const { id } = useParams(),
+  const { id } = useParams(), location = useLocation(),
     [window, setWindow] = useState<"30d" | "lifetime">("30d"),
     state = useData<any>(
       `/api/v1/source-performance/${encodeURIComponent(id ?? "")}?window=${window}`,
@@ -428,8 +404,8 @@ export function SourceDetail() {
           >
             {window === "30d" ? "Show lifetime" : "Show 30 days"}
           </button>
-          <Link className="button" to="/sources">
-            ← Sources
+          <Link className="button" to={location.state?.from ?? "/discovery?tab=sources"}>
+            Back to source health
           </Link>
         </div>
       </header>

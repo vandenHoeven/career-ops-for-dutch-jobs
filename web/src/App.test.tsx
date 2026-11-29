@@ -19,7 +19,97 @@ describe("discovery countdown",()=>{
 const response=(value:any,status=200)=>Promise.resolve({ok:status>=200&&status<300,status,json:()=>Promise.resolve(value)});
 
 describe("dashboard routes",()=>{
-  for(const [path,label] of [["/","Overview"],["/jobs","Jobs"],["/applications","Applications"],["/employers","Employers"],["/sources","Sources"],["/discovery","Discovery"],["/analytics","Analytics"],["/settings","Settings"]])it(`renders ${label}`,()=>{vi.stubGlobal("fetch",vi.fn(()=>new Promise(()=>{})));const html=renderToString(<MemoryRouter initialEntries={[path]}><App/></MemoryRouter>);expect(html).toContain("Diego");expect(html).toContain(label)});
+  for(const [path,label] of [["/","Overview"],["/jobs","Jobs"],["/applications","Applications"],["/employers","Employers"],["/discovery?tab=sources","Source health"],["/discovery","Discovery"],["/analytics","Search performance"],["/settings","Settings"]])it(`renders ${label}`,()=>{vi.stubGlobal("fetch",vi.fn(()=>new Promise(()=>{})));const html=renderToString(<MemoryRouter initialEntries={[path]}><App/></MemoryRouter>);expect(html).toContain("Diego");expect(html).toContain(label)});
+
+  it("compares timed runs and opens the selected source breakdown", async () => {
+    const older = { id: "old", started_at: "2026-11-20T10:00:00Z", status: "completed",
+      time_budget_ms: 300_000, duration_ms: 240_000, useful_match_count: 2, new_strong_count: 3, metrics_version: 1 };
+    const latest = { ...older, id: "latest", started_at: "2026-11-21T10:00:00Z", time_budget_ms: 600_000,
+      duration_ms: 600_000, useful_match_count: 3, metrics_version: 2 };
+    const fetch = vi.fn((path: string) => {
+      if (path === "/api/v1/discovery/runs") return response({ items: [{ ...latest, id: "active", status: "running" }, latest, older] });
+      if (path === "/api/v1/discovery/runs/old") return response({ ...older,
+        sources: [{ source_id: "feed", label: "Test feed", returned_count: 20, duplicate_count: 6, processed_candidates: 12, useful_match_count: 2, pull_errors: 1, collection_errors: 2 }] });
+      if (path.includes("/runs/old/trace")) return response({ items: [
+        { sequence: 1, level: "info", event_type: "adaptive-source-exhausted", message: "Feed cooling down", metadata: { reason: "cooling-down" } },
+        { sequence: 2, level: "error", event_type: "adaptive-source-failed", message: "Feed timed out" },
+      ], nextAfter: 2, droppedCount: 0 });
+      if (path.startsWith("/api/v1/jobs?")) return response({ items: [], total: 7 });
+      if (path.includes("/discovery/status")) return response({ active: false, run: null });
+      if (path === "/api/v1/coverage/trace") return response({ rejectionReasons: [], enrichment: [] });
+      if (path === "/api/v1/coverage/benchmark") return response({ byRegion: [], bySector: [], bySize: [], byOwnership: [] });
+      return response({ items: [] });
+    });
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.createElement("div"), root = createRoot(node);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/analytics"]}><App /></MemoryRouter>));
+      expect(node.textContent).toContain("7 jobs");
+      expect(fetch.mock.calls.some(([path]) => path.startsWith("/api/v1/jobs?reviewState=new&status=active&locationAccess=easy&matchState=strong"))).toBe(true);
+      const rows = Array.from(node.querySelectorAll("tbody tr"));
+      expect(rows).toHaveLength(2);
+      expect(rows[0].children[4].textContent).toBe("0.30");
+      expect(rows[1].children[4].textContent).toBe("0.50");
+      await act(async () => rows[1].querySelector("a")!.click());
+      expect(node.textContent).toContain("Test feed");
+      expect(node.textContent).toContain("1 search · 2 collection");
+      expect(node.textContent).toContain("Feed cooling down");
+      expect(node.textContent).toContain("Feed timed out");
+      expect(node.textContent).toContain("legacy duplicate counting");
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it("starts Employers with recent matches and lets the user broaden the list", async () => {
+    const fetch = vi.fn((path: string) => {
+      if (path.startsWith("/api/v1/employers?")) return response({
+        total: 1, items: [{ id: "company", canonical_name: "Example", profile_matches_30d: 2, vacancies_30d: 4 }],
+      });
+      if (path === "/api/v1/employers/company") return response({
+        canonical_name: "Example", jobs: [{ id: "job", title: "Data Scientist", status: "active" }],
+        boards: [{ id: "board", board_url: "https://example.test/careers", status: "healthy" }],
+        observations: [], attempts: [],
+      });
+      return response({ active: false, run: null });
+    });
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.createElement("div"), root = createRoot(node);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/employers"]}><App /></MemoryRouter>));
+      const employerRequests = () => fetch.mock.calls.map(([path]) => path).filter((path) => path.startsWith("/api/v1/employers?"));
+      expect(employerRequests().at(-1)).toContain("sort=matches");
+      expect(employerRequests().at(-1)).toContain("matches=true");
+      expect(node.querySelector('a[href="/employers/company"]')?.textContent).toBe("Example");
+      await act(async () => node.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+      expect(employerRequests().at(-1)).not.toContain("matches=true");
+      await act(async () => node.querySelector<HTMLAnchorElement>('a[href="/employers/company"]')!.click());
+      expect(node.querySelector('a[href="/jobs/job"]')?.textContent).toBe("Data Scientist");
+      expect(node.querySelector('a[href="https://example.test/careers"]')).toBeTruthy();
+      expect(node.querySelector("details")?.open).toBe(false);
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it("opens Jobs with the new strong easy-to-reach review queue",async()=>{
+    const requests:string[]=[];
+    vi.stubGlobal("fetch",vi.fn((input:unknown)=>{requests.push(String(input));return response(String(input).includes("/discovery/status")?{active:false,run:null}:{items:[],total:0})}));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);const node=document.createElement("div"),root=createRoot(node);
+    await act(async()=>{root.render(<MemoryRouter initialEntries={["/jobs"]}><App/></MemoryRouter>);await new Promise(resolve=>setTimeout(resolve,20))});
+    const jobsRequest=requests.find(url=>url.includes("/api/v1/jobs?"))!;
+    expect(jobsRequest).toContain("reviewState=new");expect(jobsRequest).toContain("status=active");expect(jobsRequest).toContain("locationAccess=easy");expect(jobsRequest).toContain("matchState=strong");
+    expect(node.querySelector(".quick-views .active")?.textContent).toBe("New matches");expect(node.querySelector(".location-focus .active")?.textContent).toBe("Easy");
+    await act(async()=>root.unmount());
+  });
+
+  it("links Overview Needs review to the same queue",async()=>{
+    const overview={stats:{needsReview:0,savedPreparing:0,recentlyApplied:0,followUpsDue:0},sections:{needsReview:[],saved:[],followUps:[],recentlyApplied:[]},recentJobs:[],recentRuns:[]};
+    vi.stubGlobal("fetch",vi.fn((input:unknown)=>response(String(input).includes("/api/v1/overview")?overview:{active:false,run:null})));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);const node=document.createElement("div"),root=createRoot(node);
+    await act(async()=>{root.render(<MemoryRouter initialEntries={["/"]}><App/></MemoryRouter>);await new Promise(resolve=>setTimeout(resolve,20))});
+    const link=Array.from(node.querySelectorAll<HTMLAnchorElement>(".inbox-section a")).find(item=>item.closest(".inbox-section")?.textContent?.includes("Needs review"))!;
+    expect(link.getAttribute("href")).toBe("/jobs?view=new&reviewState=new&status=active&locationAccess=easy&matchState=strong");
+    await act(async()=>root.unmount());
+  });
 
   it("places manual vacancy collection on Discovery",()=>{vi.stubGlobal("fetch",vi.fn(()=>new Promise(()=>{})));const html=renderToString(<MemoryRouter initialEntries={["/discovery"]}><App/></MemoryRouter>);expect(html).toContain("Add a vacancy by URL");expect(html).toContain("Add &amp; save")});
 
@@ -122,7 +212,7 @@ describe("dashboard routes",()=>{
     vi.stubGlobal("fetch",vi.fn((input:any)=>{const url=String(input);if(url.includes("/discovery/status"))return response({active:true,run:running});if(url.includes("/api/v1/jobs"))return response({items:[],total:0});if(url.includes("/api/v1/stats"))return response({total:0,companies:0,failures:0,duplicates:0,byRole:[]});if(url.includes("/api/v1/coverage"))return response({byProvider:[]});return response({items:[]})}));
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);const node=document.createElement("div"),root=createRoot(node);await act(async()=>{root.render(<MemoryRouter initialEntries={["/jobs"]}><App/></MemoryRouter>);await new Promise(resolve=>setTimeout(resolve,20))});
     const banner=node.querySelector<HTMLAnchorElement>(".discovery-running-banner")!;expect(banner).toBeTruthy();expect(banner.getAttribute("href")).toBe("/discovery");expect(banner.textContent).toContain("8 processed");expect(banner.textContent).toContain("2 new strong");expect(banner.textContent).not.toContain("Cancel");
-    const analytics=Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href="/analytics"]'))[0];await act(async()=>{analytics.click();await new Promise(resolve=>setTimeout(resolve,20))});expect(node.textContent).toContain("Search analytics");expect(node.querySelector(".discovery-running-banner")?.textContent).toContain("Discovery running");await act(async()=>root.unmount());
+    const analytics=Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href="/analytics"]'))[0];await act(async()=>{analytics.click();await new Promise(resolve=>setTimeout(resolve,20))});expect(node.querySelector("h1")?.textContent).toBe("Search performance");expect(node.querySelector(".discovery-running-banner")?.textContent).toContain("Discovery running");await act(async()=>root.unmount());
   });
 
   it("removes the discovery banner after the run finishes",async()=>{

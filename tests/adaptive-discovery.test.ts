@@ -49,6 +49,16 @@ test("run outcomes separate new strong matches from reward-eligible matches",()=
     store.recordDiscoveryOutcome("run","fresh",candidate,new Date(Date.now()-2*86_400_000).toISOString(),{isNew:true,matchState:"strong"});
     store.recordDiscoveryOutcome("run","unknown",candidate,undefined,{isNew:true,matchState:"strong"});
     const row=store.db.prepare("SELECT new_strong_count,useful_match_count,weighted_reward,unknown_date_count,metrics_version FROM discovery_runs WHERE id='run'").get() as any;assert.equal(row.new_strong_count,2);assert.equal(row.useful_match_count,1);assert.equal(row.weighted_reward,1);assert.equal(row.unknown_date_count,1);assert.equal(row.metrics_version,2);
+    const startedAt = new Date().toISOString();
+    store.recordDiscoveryPull({ runId: "run", armId: candidate.searchArmId, sourceId: candidate.sourceId,
+      label: "Indeed", startedAt, durationMs: 10, cursor: 0, requested: 10, returned: 3, eligible: 3, duplicates: 1, failures: 1 });
+    store.recordDiscoveryAttempt({ runId: "run", sourceId: candidate.sourceId, company: candidate.company,
+      startedAt, durationMs: 50, result: "timeout", retryable: true, jobsFetched: 0, netherlandsJobs: 0,
+      profileMatches: 0, candidate });
+    const [source] = (store.discoveryRun("run") as any).sources;
+    assert.equal(source.pull_errors, 1);
+    assert.equal(source.collection_errors, 1);
+    assert.equal(source.useful_match_count, 1);
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
 });
 

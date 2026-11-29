@@ -1049,6 +1049,9 @@ export class Store {
   discoveryRun(id: string): unknown {
     const row=this.db.prepare("SELECT * FROM discovery_runs WHERE id=?").get(id) as any;if(!row)return undefined;
     const explained:any=this.explainRun(row),adaptive=Boolean(row.time_budget_ms),now=Date.now(),sources=adaptive?this.db.prepare(`SELECT p.source_id,MAX(p.label) label,COUNT(*) pulls,SUM(p.duration_ms) acquisition_ms,SUM(p.returned) returned_count,SUM(MAX(p.eligible-p.duplicates,0)) queued_count,SUM(p.duplicates) duplicate_count,SUM(p.failures) errors,
+      SUM(p.failures) pull_errors,
+      (SELECT COUNT(*) FROM discovery_attempts a WHERE a.run_id=p.run_id AND a.source_id=p.source_id
+        AND a.result IN ('timeout','rate-limited','network-error','parse-error','invalid-record')) collection_errors,
       (SELECT COUNT(*) FROM discovery_attempts a WHERE a.run_id=p.run_id AND a.source_id=p.source_id) processed_candidates,
       (SELECT COALESCE(SUM(a.jobs_fetched),0) FROM discovery_attempts a WHERE a.run_id=p.run_id AND a.source_id=p.source_id) jobs_fetched,
       (SELECT COALESCE(SUM(o.new_strong),0) FROM discovery_outcomes o WHERE o.run_id=p.run_id AND o.source_id=p.source_id) new_strong_count,
@@ -1063,10 +1066,11 @@ export class Store {
   overview(): unknown {
     const list=(where:string)=>this.db.prepare(`SELECT jobs.*,(SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage FROM jobs WHERE ${where} ORDER BY ${recommendationOrder} LIMIT 8`).all();
     const applications=this.applications() as any[];
-    const needsReview=list("review_state='new' AND status='active' AND hard_excluded=0 AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id)");
+    const needsReviewFilter="review_state='new' AND status='active' AND match_state='strong' AND location_access_tier='easy' AND hard_excluded=0 AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id)";
+    const needsReview=list(needsReviewFilter);
     const saved=list("EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id AND a.stage IN ('saved','preparing'))");
     const followUps=this.db.prepare(`SELECT jobs.*,(SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage,(SELECT next_follow_up_at FROM applications a WHERE a.job_id=jobs.id) next_follow_up_at FROM jobs WHERE EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id AND a.next_follow_up_at IS NOT NULL AND a.next_follow_up_at<=datetime('now') AND a.stage NOT IN ('hired','rejected','withdrawn')) ORDER BY next_follow_up_at LIMIT 8`).all();
     const recentlyApplied=this.db.prepare(`SELECT jobs.*,a.stage application_stage,a.applied_at,a.updated_at application_updated_at FROM applications a JOIN jobs ON jobs.id=a.job_id WHERE a.stage IN ('applied','screening','interview','second_interview','assessment','offer','hired') ORDER BY COALESCE(a.applied_at,a.updated_at) DESC LIMIT 8`).all();
-    return { stats:{...(this.stats() as any),applications:applications.length,needsReview:(this.db.prepare("SELECT COUNT(*) value FROM jobs WHERE review_state='new' AND status='active' AND hard_excluded=0 AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id)").get() as any).value,savedPreparing:applications.filter(a=>['saved','preparing'].includes(a.stage)).length,recentlyApplied:applications.filter(a=>['applied','screening','interview','second_interview','assessment','offer','hired'].includes(a.stage)).length},sections:{needsReview,saved,followUps,recentlyApplied},recentJobs:needsReview,applications,recentRuns:this.discoveryRuns().slice(0,5) };
+    return { stats:{...(this.stats() as any),applications:applications.length,needsReview:(this.db.prepare(`SELECT COUNT(*) value FROM jobs WHERE ${needsReviewFilter}`).get() as any).value,savedPreparing:applications.filter(a=>['saved','preparing'].includes(a.stage)).length,recentlyApplied:applications.filter(a=>['applied','screening','interview','second_interview','assessment','offer','hired'].includes(a.stage)).length},sections:{needsReview,saved,followUps,recentlyApplied},recentJobs:needsReview,applications,recentRuns:this.discoveryRuns().slice(0,5) };
   }
 }
