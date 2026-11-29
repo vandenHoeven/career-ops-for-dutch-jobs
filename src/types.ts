@@ -168,7 +168,7 @@ export interface ProfileConfig {
 
 export interface ApplicationRecord {
   jobId: string; stage: ApplicationStage; notes?: string; appliedAt?: string;
-  nextFollowUpAt?: string; createdAt: string; updatedAt: string;
+  nextFollowUpAt?: string; followUpRecommendationDismissedAt?: string; createdAt: string; updatedAt: string;
 }
 
 export type Headquarters = "netherlands" | "foreign" | "unknown";

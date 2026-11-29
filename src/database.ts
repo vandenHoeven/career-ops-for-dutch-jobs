@@ -7,6 +7,7 @@ import { buildTransparentForecast, buildTransparentForecastSeries, type Forecast
 import { classifyLocationAccess } from "./locations.js";
 import { jobSearchJoin, jobSearchMatch, migrateJobSearch } from "./job-search.js";
 import { ADAPTIVE_FORECAST_MODEL_VERSION, ADAPTIVE_HISTORY_DAYS, ADAPTIVE_STRATEGY_VERSION, ADAPTIVE_TARGET, buildAdaptiveForecast, buildAdaptiveWaitingOptions, discoveryArmId, rankAdaptiveArms, recencyReward, validateDiscoveryDuration, type AdaptiveCalibration, type AdaptiveEvidence, type AdaptiveForecast, type AdaptiveForecastEvidence, type AdaptiveRank, type AdaptiveRunEvidence } from "./adaptive-discovery.js";
+import { followUpRecommendation, manualFollowUpIsDue } from "./follow-up.js";
 import type { ApplicationRecord, ApplicationStage, DiscoveryAttempt, DiscoveryCandidate, DiscoverySourceArm, Employer, JobPosting, JobStatus, LocationAccessAssessment, LocationAccessTier, ProviderId, ReviewState, ScoreLedger, SourceConfig } from "./types.js";
 
 export interface JobQuery {
@@ -260,6 +261,7 @@ export class Store {
     this.ensureColumn("jobs", "summary", "TEXT");
     this.ensureColumn("jobs", "provider_first_observed_at", "TEXT");
     this.ensureColumn("jobs", "review_state", "TEXT NOT NULL DEFAULT 'new'");
+    this.ensureColumn("applications", "follow_up_recommendation_dismissed_at", "TEXT");
     this.db.exec("UPDATE jobs SET review_state='declined' WHERE review_state='ignored';");
     this.db.exec(`UPDATE applications SET applied_at=(SELECT MIN(occurred_at) FROM application_transitions t WHERE t.job_id=applications.job_id AND t.to_stage IN ('applied','screening','interview','second_interview','assessment','offer','hired')) WHERE applied_at IS NULL AND EXISTS(SELECT 1 FROM application_transitions t WHERE t.job_id=applications.job_id AND t.to_stage IN ('applied','screening','interview','second_interview','assessment','offer','hired'));`);
     this.ensureColumn("jobs", "enrichment_status", "TEXT NOT NULL DEFAULT 'unavailable'");
@@ -924,7 +926,10 @@ export class Store {
   aiCache(key: string): unknown { const row = this.db.prepare("SELECT assessment_json FROM ai_score_cache WHERE cache_key=?").get(key) as any; return row ? JSON.parse(row.assessment_json) : undefined; }
   saveAiCache(key: string, jobId: string, model: string, value: unknown): void { this.db.prepare("INSERT OR REPLACE INTO ai_score_cache(cache_key,job_id,model,assessment_json,created_at) VALUES(?,?,?,?,?)").run(key, jobId, model, JSON.stringify(value), new Date().toISOString()); }
   updateReviewState(id: string, state: ReviewState): void { this.db.prepare("UPDATE jobs SET review_state=? WHERE id=?").run(state, id); }
-  upsertApplication(jobId: string, input: { stage?: ApplicationStage; notes?: string | null; appliedAt?: string | null; nextFollowUpAt?: string | null; transitionNote?: string }): ApplicationRecord {
+  private applicationWithRecommendation<T extends Record<string, any>>(row: T): T & { follow_up_recommendation: ReturnType<typeof followUpRecommendation> } {
+    return { ...row, follow_up_recommendation: followUpRecommendation(row as any) };
+  }
+  upsertApplication(jobId: string, input: { stage?: ApplicationStage; notes?: string | null; appliedAt?: string | null; nextFollowUpAt?: string | null; transitionNote?: string; dismissFollowUpRecommendation?: boolean }): ApplicationRecord & { follow_up_recommendation: ReturnType<typeof followUpRecommendation> } {
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT * FROM applications WHERE job_id=?").get(jobId) as any;
       const stage = input.stage ?? existing?.stage;
@@ -935,18 +940,20 @@ export class Store {
       const appliedAt = input.appliedAt === undefined
         ? (existing?.applied_at ?? (submittedStages.has(stage) || closedAfterSubmission ? now : null))
         : input.appliedAt;
-      this.db.prepare(`INSERT INTO applications(job_id,stage,notes,applied_at,next_follow_up_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(job_id) DO UPDATE SET stage=excluded.stage,notes=excluded.notes,applied_at=excluded.applied_at,next_follow_up_at=excluded.next_follow_up_at,updated_at=excluded.updated_at`)
-        .run(jobId, stage, input.notes === undefined ? existing?.notes ?? null : input.notes, appliedAt, input.nextFollowUpAt === undefined ? existing?.next_follow_up_at ?? null : input.nextFollowUpAt, existing?.created_at ?? now, now);
-      if (!existing || existing.stage !== stage) this.db.prepare("INSERT INTO application_transitions(job_id,from_stage,to_stage,occurred_at,note) VALUES(?,?,?,?,?)").run(jobId, existing?.stage ?? null, stage, now, input.transitionNote ?? null);
+      const stageChanged = !existing || existing.stage !== stage;
+      const dismissedAt = stageChanged ? null : input.dismissFollowUpRecommendation ? now : existing?.follow_up_recommendation_dismissed_at ?? null;
+      this.db.prepare(`INSERT INTO applications(job_id,stage,notes,applied_at,next_follow_up_at,follow_up_recommendation_dismissed_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(job_id) DO UPDATE SET stage=excluded.stage,notes=excluded.notes,applied_at=excluded.applied_at,next_follow_up_at=excluded.next_follow_up_at,follow_up_recommendation_dismissed_at=excluded.follow_up_recommendation_dismissed_at,updated_at=excluded.updated_at`)
+        .run(jobId, stage, input.notes === undefined ? existing?.notes ?? null : input.notes, appliedAt, input.nextFollowUpAt === undefined ? existing?.next_follow_up_at ?? null : input.nextFollowUpAt, dismissedAt, existing?.created_at ?? now, now);
+      if (stageChanged) this.db.prepare("INSERT INTO application_transitions(job_id,from_stage,to_stage,occurred_at,note) VALUES(?,?,?,?,?)").run(jobId, existing?.stage ?? null, stage, now, input.transitionNote ?? null);
       this.db.prepare("UPDATE jobs SET review_state='reviewed' WHERE id=?").run(jobId);
-      const row = this.db.prepare("SELECT * FROM applications WHERE job_id=?").get(jobId) as any;
-      return { jobId, stage: row.stage, notes: row.notes, appliedAt: row.applied_at, nextFollowUpAt: row.next_follow_up_at, createdAt: row.created_at, updatedAt: row.updated_at };
+      const row = this.db.prepare("SELECT a.*,(SELECT MAX(t.occurred_at) FROM application_transitions t WHERE t.job_id=a.job_id AND t.to_stage=a.stage) stage_changed_at FROM applications a WHERE job_id=?").get(jobId) as any;
+      return { jobId, stage: row.stage, notes: row.notes, appliedAt: row.applied_at, nextFollowUpAt: row.next_follow_up_at, followUpRecommendationDismissedAt: row.follow_up_recommendation_dismissed_at, createdAt: row.created_at, updatedAt: row.updated_at, follow_up_recommendation: followUpRecommendation(row) };
     });
   }
   applications(): unknown[] {
-    return this.db.prepare(`
-      SELECT a.job_id, a.stage, a.notes, a.applied_at, a.next_follow_up_at, a.created_at, a.updated_at record_updated_at,
+    return (this.db.prepare(`
+      SELECT a.job_id, a.stage, a.notes, a.applied_at, a.next_follow_up_at, a.follow_up_recommendation_dismissed_at, a.created_at, a.updated_at record_updated_at,
         COALESCE((SELECT MAX(t.occurred_at) FROM application_transitions t WHERE t.job_id=a.job_id),a.updated_at) updated_at,
         (SELECT MAX(t.occurred_at) FROM application_transitions t WHERE t.job_id=a.job_id AND t.to_stage=a.stage) stage_changed_at,
         j.company, j.title, j.location, j.overall_score, j.canonical_url, j.apply_url, j.status, j.review_state,
@@ -956,7 +963,7 @@ export class Store {
         WHEN 'second_interview' THEN 4 WHEN 'interview' THEN 5 WHEN 'screening' THEN 6 WHEN 'applied' THEN 7
         WHEN 'preparing' THEN 8 WHEN 'saved' THEN 9 WHEN 'rejected' THEN 10 WHEN 'withdrawn' THEN 11 ELSE 12 END,
         updated_at DESC
-    `).all();
+    `).all() as any[]).map(row => this.applicationWithRecommendation(row));
   }
   applicationHistory(jobId: string): unknown[] { return this.db.prepare("SELECT * FROM application_transitions WHERE job_id=? ORDER BY occurred_at DESC").all(jobId); }
   applicationDocuments(jobId: string): unknown[] { return this.db.prepare("SELECT id,job_id,category,label,original_name,mime_type,size_bytes,checksum,submission_date,replaces_id,created_at FROM application_documents WHERE job_id=? ORDER BY created_at DESC").all(jobId); }
@@ -1011,7 +1018,7 @@ export class Store {
     if (match) params.unshift(match);
     return Number(this.db.prepare(`SELECT COUNT(*) count FROM jobs ${jobSearchJoin(match)} ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}`).get(...params)?.count);
   }
-  job(id: string): unknown { const row = this.db.prepare("SELECT jobs.*, (SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage FROM jobs WHERE id=?").get(id) as any; return row ? { ...row, matchState:row.match_state, uncertaintyReasons:JSON.parse(row.uncertainty_reasons_json??'[]'),collectionProvenance:this.db.prepare('SELECT source_id,provider,board_url,observed_at FROM source_observations WHERE job_id=? ORDER BY observed_at DESC').all(id), application: this.db.prepare("SELECT a.*,(SELECT MAX(t.occurred_at) FROM application_transitions t WHERE t.job_id=a.job_id AND t.to_stage=a.stage) stage_changed_at FROM applications a WHERE job_id=?").get(id), transitions: this.applicationHistory(id), documents:this.applicationDocuments(id) } : undefined; }
+  job(id: string): unknown { const row = this.db.prepare("SELECT jobs.*, (SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage FROM jobs WHERE id=?").get(id) as any; if (!row) return undefined; const application=this.db.prepare("SELECT a.*,(SELECT MAX(t.occurred_at) FROM application_transitions t WHERE t.job_id=a.job_id AND t.to_stage=a.stage) stage_changed_at FROM applications a WHERE job_id=?").get(id) as any; return { ...row, matchState:row.match_state, uncertaintyReasons:JSON.parse(row.uncertainty_reasons_json??'[]'),collectionProvenance:this.db.prepare('SELECT source_id,provider,board_url,observed_at FROM source_observations WHERE job_id=? ORDER BY observed_at DESC').all(id), application:application?this.applicationWithRecommendation(application):undefined, transitions: this.applicationHistory(id), documents:this.applicationDocuments(id) }; }
   jobTrace(id: string): unknown {
     const job = this.job(id) as any; if (!job) return undefined;
     const dates = [
@@ -1041,7 +1048,7 @@ export class Store {
       failures: scalar("SELECT COUNT(*) value FROM failure_events"),
       duplicates: scalar("SELECT COALESCE(SUM(duplicate_count),0) value FROM scan_runs"),
       newJobs: scalar("SELECT COUNT(*) value FROM jobs WHERE review_state='new' AND status='active' AND hard_excluded=0 AND COALESCE(overall_score,0)>0"),
-      followUpsDue: scalar("SELECT COUNT(*) value FROM applications WHERE next_follow_up_at IS NOT NULL AND next_follow_up_at<=datetime('now')"),
+      followUpsDue: (this.applications() as any[]).filter(application => !["hired","rejected","withdrawn"].includes(application.stage) && (manualFollowUpIsDue(application.next_follow_up_at) || application.follow_up_recommendation)).length,
       byStage: this.db.prepare("SELECT stage,COUNT(*) count FROM applications GROUP BY stage ORDER BY count DESC").all(),
       scoreDistribution: this.db.prepare("SELECT (COALESCE(overall_score,0)/10)*10 bucket,COUNT(*) count FROM jobs GROUP BY bucket ORDER BY bucket").all(),
     };
@@ -1069,7 +1076,7 @@ export class Store {
     const needsReviewFilter="review_state='new' AND status='active' AND match_state='strong' AND location_access_tier='easy' AND hard_excluded=0 AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id)";
     const needsReview=list(needsReviewFilter);
     const saved=list("EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id AND a.stage IN ('saved','preparing'))");
-    const followUps=this.db.prepare(`SELECT jobs.*,(SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage,(SELECT next_follow_up_at FROM applications a WHERE a.job_id=jobs.id) next_follow_up_at FROM jobs WHERE EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id AND a.next_follow_up_at IS NOT NULL AND a.next_follow_up_at<=datetime('now') AND a.stage NOT IN ('hired','rejected','withdrawn')) ORDER BY next_follow_up_at LIMIT 8`).all();
+    const followUps=applications.filter(application => !["hired","rejected","withdrawn"].includes(application.stage) && (manualFollowUpIsDue(application.next_follow_up_at) || application.follow_up_recommendation)).sort((left,right)=>String(left.next_follow_up_at??left.follow_up_recommendation?.due_date).localeCompare(String(right.next_follow_up_at??right.follow_up_recommendation?.due_date))).slice(0,8).map(application=>({...application,id:application.job_id,application_stage:application.stage}));
     const recentlyApplied=this.db.prepare(`SELECT jobs.*,a.stage application_stage,a.applied_at,a.updated_at application_updated_at FROM applications a JOIN jobs ON jobs.id=a.job_id WHERE a.stage IN ('applied','screening','interview','second_interview','assessment','offer','hired') ORDER BY COALESCE(a.applied_at,a.updated_at) DESC LIMIT 8`).all();
     return { stats:{...(this.stats() as any),applications:applications.length,needsReview:(this.db.prepare(`SELECT COUNT(*) value FROM jobs WHERE ${needsReviewFilter}`).get() as any).value,savedPreparing:applications.filter(a=>['saved','preparing'].includes(a.stage)).length,recentlyApplied:applications.filter(a=>['applied','screening','interview','second_interview','assessment','offer','hired'].includes(a.stage)).length},sections:{needsReview,saved,followUps,recentlyApplied},recentJobs:needsReview,applications,recentRuns:this.discoveryRuns().slice(0,5) };
   }

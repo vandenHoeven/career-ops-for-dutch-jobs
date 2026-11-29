@@ -18,6 +18,7 @@ test("dashboard API validates review and application writes", async () => {
     const review = await fetch(`${base}/api/v1/jobs/${job.id}/review`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ state: "reviewed" }) }); assert.equal(review.status, 200);
     const bad = await fetch(`${base}/api/v1/jobs/${job.id}/application`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ stage: "invented" }) }); assert.equal(bad.status, 400);
     const saved = await fetch(`${base}/api/v1/jobs/${job.id}/application`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ stage: "saved", notes: "Review later" }) }); assert.equal(saved.status, 200);
+    const invalidDismissal = await fetch(`${base}/api/v1/jobs/${job.id}/application`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ dismissFollowUpRecommendation: false }) }); assert.equal(invalidDismissal.status, 400);
     const partial = await fetch(`${base}/api/v1/jobs/${job.id}/application`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ stage: "preparing" }) }); assert.equal(partial.status, 200);
     assert.equal((await partial.json() as any).notes, "Review later", "partial application updates preserve omitted fields");
     const applications: any = await (await fetch(`${base}/api/v1/applications`)).json(); assert.equal(applications.items[0].stage, "preparing");

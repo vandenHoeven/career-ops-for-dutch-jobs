@@ -495,6 +495,13 @@ const stageGroups:{key:string;label:string;stages:string[];dropStage:string;clos
 ];
 const stageRank=(stage:string)=>applicationStages.findIndex(value=>value===stage);
 const stageOptions=applicationStageMeta.map(stage=><option key={stage.value} value={stage.value}>{stage.label}</option>);
+const localToday=()=>{const parts=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Amsterdam",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(part=>[part.type,part.value]));return `${parts.year}-${parts.month}-${parts.day}`};
+
+function FollowUpRecommendation({recommendation,onSet,onDismiss,compact=false}:{recommendation:any;onSet?:()=>void;onDismiss?:()=>void;compact?:boolean}){
+  if(!recommendation)return null;
+  const timing=recommendation.overdue_business_days?`${recommendation.overdue_business_days} business days overdue`:`Due today`;
+  return <div className={`follow-up-recommendation ${compact?"compact":""}`}><div><strong>Recommended follow-up</strong><small>{timing} · after {recommendation.threshold_business_days} business days</small></div>{onSet&&onDismiss&&<span><button type="button" className="primary" onClick={onSet}>Set for today</button><button type="button" onClick={onDismiss}>Dismiss</button></span>}</div>;
+}
 
 function ApplicationWorkspace({job,reload}:{job:Job;reload:()=>void}){
   const current=job.application,[notes,setNotes]=useState(current?.notes??""),[appliedAt,setAppliedAt]=useState(current?.applied_at?.slice(0,10)??""),[followUp,setFollowUp]=useState(current?.next_follow_up_at?.slice(0,10)??""),[saveState,setSaveState]=useState("Saved"),[category,setCategory]=useState("cv"),[label,setLabel]=useState(""),[uploading,setUploading]=useState(false);
@@ -504,6 +511,7 @@ function ApplicationWorkspace({job,reload}:{job:Job;reload:()=>void}){
   const upload=async(file?:File)=>{if(!file)return;if(file.size>25*1024*1024){alert("File exceeds the 25 MB limit");return}setUploading(true);try{const query=new URLSearchParams({category,label});await api(`/api/v1/jobs/${job.id}/application/documents?${query}`,{method:"POST",headers:{"content-type":file.type||"application/octet-stream","x-file-name":encodeURIComponent(file.name)},body:file});reload()}catch(error:any){alert(error.message)}finally{setUploading(false)}};
   const remove=async(id:string)=>{if(!confirm("Permanently delete this local file? This cannot be undone."))return;await api(`/api/v1/application-documents/${id}`,{method:"DELETE"});reload()};
   return <section className="application-workspace evidence-section"><div className="section-heading"><div><p>Application workspace</p><h2>Track what you submitted</h2></div><span className={`save-state ${saveState.startsWith("Error")?"error":""}`}>{saveState}</span></div>
+    <FollowUpRecommendation recommendation={current?.follow_up_recommendation} onSet={()=>void save({nextFollowUpAt:localToday()})} onDismiss={()=>void save({dismissFollowUpRecommendation:true})}/>
     <div className="application-fields"><label>Exact stage<select value={current?.stage??"saved"} onChange={e=>changeStage(e.target.value)}>{stageOptions}</select></label><label>Applied date<input type="date" value={appliedAt} onChange={e=>setAppliedAt(e.target.value)} onBlur={()=>save({appliedAt:appliedAt||null})}/></label><label>Next follow-up<input type="date" value={followUp} onChange={e=>setFollowUp(e.target.value)} onBlur={()=>save({nextFollowUpAt:followUp||null})}/></label></div>
     <label className="notes-field">Notes<textarea value={notes} placeholder="Contacts, preparation notes, status…" onChange={e=>setNotes(e.target.value)} onBlur={()=>save({notes})}/></label>
     <div className="documents-head"><div><h3>Submitted documents</h3><p>PDF, DOCX, or TXT · up to 25 MB · previous versions are retained</p></div><select value={category} onChange={e=>setCategory(e.target.value)}><option value="cv">CV</option><option value="motivation">Motivation letter</option><option value="other">Other</option></select><input aria-label="Document label" placeholder="Version label (optional)" value={label} onChange={e=>setLabel(e.target.value)}/><label className="button">{uploading?"Uploading…":"Upload file"}<input hidden type="file" accept=".pdf,.docx,.txt" disabled={uploading} onChange={e=>upload(e.target.files?.[0])}/></label></div>
@@ -517,6 +525,7 @@ function Applications(){
   useEffect(()=>{try{localStorage.setItem("application-closed-columns",JSON.stringify(collapsed))}catch{}},[collapsed]);
   const items=(state.data?.items??[]).filter((item:any)=>(!q||`${item.title} ${item.company}`.toLowerCase().includes(q.toLowerCase()))&&(scope==="all"||(scope==="to-apply"?["saved","preparing"].includes(item.stage):["applied","screening","interview","second_interview","assessment","offer","hired"].includes(item.stage))));
   const move=async(item:any,stage:string)=>{if(stageRank(stage)<stageRank(item.stage)&&!confirm(`Move ${item.title} back from ${stageLabel(item.stage)} to ${stageLabel(stage)}?`))return;await api(`/api/v1/jobs/${item.job_id}/application`,{method:"PATCH",body:JSON.stringify({stage})});state.reload()};
+  const followUp=async(item:any,value:Record<string,unknown>)=>{await api(`/api/v1/jobs/${item.job_id}/application`,{method:"PATCH",body:JSON.stringify(value)});state.reload()};
   const toggleColumn=(key:string)=>setCollapsed(value=>({...value,[key]:!value[key]}));
   return <Page eyebrow="Application pipeline" title="Applications" actions={<div className="layout-switch"><button className={layout==="kanban"?"active":""} onClick={()=>setLayout("kanban")}>Board</button><button className={layout==="table"?"active":""} onClick={()=>setLayout("table")}>Table</button></div>}>
     <div className="application-filters"><input placeholder="Search applications…" value={q} onChange={e=>setQ(e.target.value)}/><button className={scope==="all"?"active":""} onClick={()=>setScope("all")}>All</button><button className={scope==="to-apply"?"active":""} onClick={()=>setScope("to-apply")}>To apply</button><button className={scope==="submitted"?"active":""} onClick={()=>setScope("submitted")}>Submitted</button></div>
@@ -533,10 +542,11 @@ function Applications(){
             <dd>{item.stage_changed_at ? <time dateTime={item.stage_changed_at}>{date(item.stage_changed_at)}</time> : "Stage date unavailable"}</dd>
             <dt>Documents</dt><dd>{item.document_count}</dd>
           </dl>
+          <FollowUpRecommendation recommendation={item.follow_up_recommendation} compact onSet={()=>void followUp(item,{nextFollowUpAt:localToday()})} onDismiss={()=>void followUp(item,{dismissFollowUpRecommendation:true})}/>
           <select aria-label={`Exact stage for ${item.title}`} value={item.stage} onChange={e=>move(item,e.target.value)}>{stageOptions}</select>
         </article>)}</div>
       </section>
-    })}</div>:<div className="application-table"><table><thead><tr><th>Role</th><th>Stage</th><th>Score</th><th>Applied</th><th>Follow-up</th><th>Documents</th><th>Updated</th></tr></thead><tbody>{items.map((item:any)=><tr key={item.job_id}><td><Link to={`/jobs/${item.job_id}`}><strong>{item.title}</strong><small>{item.company}</small></Link></td><td><select value={item.stage} onChange={e=>move(item,e.target.value)}>{stageOptions}</select></td><td>{item.overall_score??"—"}</td><td>{date(item.applied_at)}</td><td>{date(item.next_follow_up_at)}</td><td>{item.document_count}</td><td>{date(item.updated_at)}</td></tr>)}</tbody></table></div>}
+    })}</div>:<div className="application-table"><table><thead><tr><th>Role</th><th>Stage</th><th>Score</th><th>Applied</th><th>Follow-up</th><th>Documents</th><th>Updated</th></tr></thead><tbody>{items.map((item:any)=><tr key={item.job_id}><td><Link to={`/jobs/${item.job_id}`}><strong>{item.title}</strong><small>{item.company}</small></Link></td><td><select value={item.stage} onChange={e=>move(item,e.target.value)}>{stageOptions}</select></td><td>{item.overall_score??"—"}</td><td>{date(item.applied_at)}</td><td>{item.next_follow_up_at?<><strong>Scheduled</strong><small>{date(item.next_follow_up_at)}</small></>:<FollowUpRecommendation recommendation={item.follow_up_recommendation} compact onSet={()=>void followUp(item,{nextFollowUpAt:localToday()})} onDismiss={()=>void followUp(item,{dismissFollowUpRecommendation:true})}/>}</td><td>{item.document_count}</td><td>{date(item.updated_at)}</td></tr>)}</tbody></table></div>}
   </Page>
 }
 
@@ -783,7 +793,7 @@ function Overview() {
 }
 
 function Inbox({title,eyebrow,items,href,empty}:{title:string;eyebrow:string;items:Job[];href:string;empty:string}){
-  return <section className="inbox-section"><header><div><p>{eyebrow}</p><h2>{title}</h2></div><Link to={href}>View all →</Link></header><div>{items.map(job=><Link className="inbox-row" key={job.id} to={`/jobs/${job.id}`}><Score job={job}/><span><strong>{job.title}</strong><small>{job.company} · {job.application_stage?stageLabel(job.application_stage):job.review_state}</small></span><b>›</b></Link>)}{!items.length&&<p className="inbox-empty">{empty}</p>}</div></section>
+  return <section className="inbox-section"><header><div><p>{eyebrow}</p><h2>{title}</h2></div><Link to={href}>View all →</Link></header><div>{items.map(job=><Link className="inbox-row" key={job.id} to={`/jobs/${job.id}`}><Score job={job}/><span><strong>{job.title}</strong><small>{job.company} · {job.follow_up_recommendation?"Recommended follow-up":job.application_stage?stageLabel(job.application_stage):job.review_state}</small></span><b>›</b></Link>)}{!items.length&&<p className="inbox-empty">{empty}</p>}</div></section>
 }
 
 function RunList({ runs }: { runs: any[] }) {

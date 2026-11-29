@@ -126,6 +126,8 @@ Drag a card to another column or use its stage selector. Each card shows the ori
 
 Hired applications appear in the Offer column. Rejected and Withdrawn have separate collapsible columns. Follow-up reminders are available in the Applications table, job details, and the Overview’s **Follow-ups due** list. Job details also show notes, documents, and the full stage history.
 
+For active stages after an employer response, the dashboard recommends a follow-up when the stage has not changed for a while: Screening after 7 business days, either interview stage after 5, Assessment after 7, and Offer after 3. Business days are Monday through Friday in the Europe/Amsterdam time zone. A manual follow-up date takes precedence. A due recommendation can be set as today’s reminder or dismissed until the application changes stage; Applied and closed stages do not receive automatic recommendations.
+
 ### Employers
 
 Employers shows which organizations have been observed, whether they are hiring in the Netherlands, their known boards and board health, recent vacancies, and stored matches. Employer detail pages separate verified evidence from unknown company attributes.

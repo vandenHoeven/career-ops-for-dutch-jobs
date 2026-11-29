@@ -133,3 +133,26 @@ test("application stage dates follow actual moves and survive notes and reminder
     assert.equal(current().stage_changed_at, null);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("follow-up recommendations can be dismissed and reset on the next stage", t => {
+  const dir = mkdtempSync(join(tmpdir(), "diego-follow-up-")), store = new Store(join(dir, "test.sqlite"));
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-02T12:00:00Z") });
+  try {
+    store.startRun("run");
+    const job: JobPosting = { ...base, id: "cccccccccccccccccccccccc", provider: "greenhouse", sourceId: "fixture", canonicalUrl: base.url, roleFamily: "research", matchEvidence: { roleFamily: "research", roleTerm: "researcher", locationTerm: "amsterdam" }, firstSeenAt: new Date().toISOString(), lastSeenAt: new Date().toISOString(), status: "active" };
+    store.upsertJob(job, "dddddddddddddddddddddddd", "run");
+    store.upsertApplication(job.id, { stage: "screening" });
+    t.mock.timers.tick(9 * 86_400_000);
+    assert.equal((store.applications()[0] as any).follow_up_recommendation?.due_date, "2026-11-11");
+    assert.equal((store.stats() as any).followUpsDue, 1);
+    store.upsertApplication(job.id, { dismissFollowUpRecommendation: true });
+    assert.equal((store.applications()[0] as any).follow_up_recommendation, null);
+    store.upsertApplication(job.id, { notes: "Still waiting" });
+    assert.equal((store.applications()[0] as any).follow_up_recommendation, null, "ordinary edits preserve dismissal");
+    store.upsertApplication(job.id, { stage: "offer" });
+    t.mock.timers.tick(5 * 86_400_000);
+    assert.ok((store.applications()[0] as any).follow_up_recommendation, "a stage change starts a fresh recommendation window");
+    store.upsertApplication(job.id, { nextFollowUpAt: "2026-11-20" });
+    assert.equal((store.applications()[0] as any).follow_up_recommendation, null, "manual dates are authoritative");
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});

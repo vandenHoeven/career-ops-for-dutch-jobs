@@ -297,4 +297,26 @@ describe("dashboard routes",()=>{
       expect(node.querySelector(".application-table")?.textContent).toContain("29 Nov");
     } finally { await act(async () => root.unmount()); }
   });
+
+  it("shows recommended follow-up actions and sends set and dismiss updates", async () => {
+    const updates: any[] = [];
+    const item = { job_id: "a", title: "Researcher", company: "Acme", stage: "screening", document_count: 0, stage_changed_at: "2026-11-10T12:00:00Z", follow_up_recommendation: { due_date: "2026-11-19", stage: "screening", threshold_business_days: 7, overdue_business_days: 6, reason: "No stage change for 7 business days" } };
+    vi.stubGlobal("fetch", vi.fn((input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/applications")) return response({ items: [item] });
+      if (url.endsWith("/api/v1/jobs/a/application") && init?.method === "PATCH") updates.push(JSON.parse(String(init.body)));
+      if (url.includes("/discovery/status")) return response({ active: false, run: null });
+      return response({});
+    }));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.createElement("div"), root = createRoot(node);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/applications"]}><App /></MemoryRouter>));
+      expect(node.querySelector(".follow-up-recommendation")?.textContent).toContain("6 business days overdue");
+      await act(async () => Array.from(node.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Set for today")!.click());
+      await act(async () => Array.from(node.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Dismiss")!.click());
+      expect(updates[0].nextFollowUpAt).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(updates[1]).toEqual({ dismissFollowUpRecommendation: true });
+    } finally { await act(async () => root.unmount()); }
+  });
 });
