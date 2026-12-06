@@ -10,12 +10,14 @@ import {
   useNavigate,
   useParams,
 } from "react-router-dom";
-import LegacyApp from "./App";
 import { api, ApiError, applicationStageMeta, date, stageLabel, stages } from "./api";
 import "./dense.css";
 import "./action-column.css";
-import LocationSettings from "./LocationSettings";
+import SettingsPage from "./SettingsPage";
+import { HelpPage, WelcomePage } from "./WorkspaceGuide";
+import { useReviewPreferences, useWorkspaceSettings, WorkspaceSettingsProvider } from "./WorkspaceSettings";
 import "./location-settings.css";
+import "./workspace-settings.css";
 import { EmployerDetail, EmployersPage } from "./EmployerIntelligence";
 import { SourceDetail, SourcesPage } from "./SourceIntelligence";
 import { DiscoveryForecast, useDiscoveryPreview } from "./DiscoveryForecast";
@@ -30,31 +32,36 @@ const navigation = [
   ["/", "Overview", "⌂"],
   ["/jobs", "Jobs", "◇"],
   ["/applications", "Applications", "▤"],
-  ["/employers", "Employers", "◉"],
   ["/discovery", "Discovery", "↻"],
-  ["/analytics", "Search performance", "▥"],
+  ["/advanced", "Advanced", "▥"],
   ["/settings", "Settings", "⚙"],
 ];
-const newMatchFilters = { reviewState: "new", status: "active", locationAccess: "easy", matchState: "strong" };
-const newMatchesUrl = `/jobs?${new URLSearchParams({ view: "new", ...newMatchFilters })}`;
+const newMatchFilters = (easy: boolean) => ({
+  reviewState: "new", status: "active", ...(easy ? { locationAccess: "easy" } : {}), matchState: "strong",
+});
+const newMatchesUrl = (easy: boolean) => `/jobs?${new URLSearchParams({ view: "new", ...newMatchFilters(easy) })}`;
 function Shell({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
+  const isAdvanced = pathname === "/analytics" || pathname === "/employers" || pathname.startsWith("/employers/");
+  const links = (mobile = false) => navigation.map(([to, label, icon]) => (
+    <NavLink key={to} to={to} end={to === "/"} className={({ isActive }) => isActive || (to === "/advanced" && isAdvanced) ? "active" : undefined}
+      aria-current={to === "/advanced" && isAdvanced ? "page" : undefined}>
+      <span aria-hidden="true">{icon}</span>{mobile ? <small>{label}</small> : label}
+    </NavLink>
+  ));
   return (
     <div className="shell dense-shell">
       <aside>
-        <div className="brand">
-          <span className="mark">D</span>
+        <div className="brand workspace-brand">
+          <span className="mark" aria-hidden="true">D</span>
           <div>
-            <strong>Diego</strong>
-            <small>Career Ops</small>
+            <strong>Career Ops</strong>
+            <small>by Diego van den Hoeven</small>
           </div>
         </div>
-        <nav>
-          {navigation.map(([to, label, icon]) => (
-            <NavLink key={to} to={to} end={to === "/"}>
-              <span>{icon}</span>
-              {label}
-            </NavLink>
-          ))}
+        <nav aria-label="Main navigation">
+          {links()}
+          <NavLink to="/help"><span aria-hidden="true">?</span>Help</NavLink>
         </nav>
         <div className="local">
           <i />
@@ -62,16 +69,12 @@ function Shell({ children }: { children: ReactNode }) {
         </div>
       </aside>
       <main>
+        <header className="mobile-workspace"><strong>Career Ops <small>by Diego van den Hoeven</small></strong><Link to="/help">Help</Link></header>
         <DiscoveryRunningBanner />
         {children}
       </main>
-      <div className="mobile-nav">
-        {navigation.slice(0, 6).map(([to, label, icon]) => (
-          <NavLink key={to} to={to} end={to === "/"}>
-            <span>{icon}</span>
-            <small>{label}</small>
-          </NavLink>
-        ))}
+      <div className="mobile-nav" aria-label="Main navigation" role="navigation">
+        {links(true)}
       </div>
     </div>
   );
@@ -279,11 +282,13 @@ function JobTable({
 }
 
 function Jobs() {
+  const { easyQueue, city } = useReviewPreferences();
+  const defaultCommute = easyQueue ? "easy" : "all";
   const location=useLocation(),navigate=useNavigate(),params=new URLSearchParams(location.search),view=params.get("view")??"new",newMatches=view==="new",
-    q=params.get("q")??"",matchState=params.get("matchState")??(newMatches?"strong":"eligible"),role=params.get("roleFamily")??"",provider=params.get("provider")??"",work=params.get("workArrangement")??"",locationAccess=params.get("locationAccess")??(newMatches?"easy":"all"),sort=params.get("sort")??(q.trim()?"relevance":"score"),reviewState=params.get("reviewState"),reviewStates=(reviewState??(newMatches?"new":"")).split(",").filter(value=>value!=="all"),applicationStages=(params.get("applicationStage")??"").split(",").filter(Boolean),size=params.get("size")??"50",page=Number(params.get("page")??0);
+    q=params.get("q")??"",matchState=params.get("matchState")??(newMatches?"strong":"eligible"),role=params.get("roleFamily")??"",provider=params.get("provider")??"",work=params.get("workArrangement")??"",locationAccess=params.get("locationAccess")??(newMatches?defaultCommute:"all"),sort=params.get("sort")??(q.trim()?"relevance":"score"),reviewState=params.get("reviewState"),reviewStates=(reviewState??(newMatches?"new":"")).split(",").filter(value=>value!=="all"),applicationStages=(params.get("applicationStage")??"").split(",").filter(Boolean),size=params.get("size")??"50",page=Number(params.get("page")??0);
   const [selected,setSelected]=useState<Set<string>>(()=>new Set(JSON.parse(sessionStorage.getItem("jobs:selected")??"[]"))),[loaded,setLoaded]=useState(Number(sessionStorage.getItem("jobs:loaded")??50));
   const update=(values:Record<string,string>,keepPage=false)=>{const next=new URLSearchParams(location.search);Object.entries(values).forEach(([key,value])=>value?next.set(key,value):next.delete(key));if(!keepPage)next.delete("page");setSelected(new Set());setLoaded(50);navigate(`/jobs?${next}`)};
-  const viewDefaults:Record<string,Record<string,string>>={new:{reviewState:"new",applicationStage:"",status:"active",locationAccess:"easy",matchState:"strong"},saved:{reviewState:"",applicationStage:"saved,preparing",status:""},submitted:{reviewState:"",applicationStage:"applied,screening,interview,second_interview,assessment,offer,hired",status:""},declined:{reviewState:"declined",applicationStage:"",status:""},active:{reviewState:"new,reviewed",applicationStage:"",status:"active"},expired:{reviewState:"",applicationStage:"",status:"expired"}};
+  const viewDefaults:Record<string,Record<string,string>>={new:{reviewState:"new",applicationStage:"",status:"active",locationAccess:defaultCommute,matchState:"strong"},saved:{reviewState:"",applicationStage:"saved,preparing",status:""},submitted:{reviewState:"",applicationStage:"applied,screening,interview,second_interview,assessment,offer,hired",status:""},declined:{reviewState:"declined",applicationStage:"",status:""},active:{reviewState:"new,reviewed",applicationStage:"",status:"active"},expired:{reviewState:"",applicationStage:"",status:"expired"}};
   const chooseView=(name:string)=>{const next=new URLSearchParams();next.set("view",name);Object.entries(viewDefaults[name]).forEach(([k,v])=>v&&next.set(k,v));next.set("size",size);navigate(`/jobs?${next}`);setSelected(new Set());setLoaded(50)};
   const limit=size==="continuous"?loaded:Number(size),offset=size==="continuous"?0:page*limit;
   const query=new URLSearchParams(location.search);query.delete("view");query.delete("size");query.delete("page");
@@ -308,7 +313,7 @@ function Jobs() {
       }
     >
       <div className="quick-views">{Object.entries({new:"New matches",saved:"Saved / preparing",submitted:"Submitted",declined:"Declined",active:"Active",expired:"Expired"}).map(([key,label])=><button className={view===key?"active":""} key={key} onClick={()=>chooseView(key)}>{label}</button>)}</div>
-      <div className="location-focus" aria-label="Location accessibility"><span>From Den Bosch</span>{[['all','All'],['easy','Easy'],['medium','Medium'],['hard','Hard'],['remote','Remote'],['unknown','Unknown']].map(([value,label])=><button key={label} className={locationAccess===value?"active":""} onClick={()=>update({locationAccess:value})}>{label}</button>)}</div>
+      <div className="location-focus" aria-label="Location accessibility"><span>{city ? `From ${city}` : "Location access"}</span>{[['all','All'],['easy','Easy'],['medium','Medium'],['hard','Hard'],['remote','Remote'],['unknown','Unknown']].map(([value,label])=><button key={label} className={locationAccess===value?"active":""} onClick={()=>update({locationAccess:value})}>{label}</button>)}</div>
       <div className="jobs-toolbar filter-grid">
         <input
           aria-label="Search"
@@ -739,7 +744,10 @@ function JobDetail() {
 }
 
 function Overview() {
-  const state = useData<any>("/api/v1/overview");
+  const { settings } = useWorkspaceSettings();
+  const { easyQueue, city } = useReviewPreferences();
+  const state = useData<any>(settings?.showWelcome ? undefined : "/api/v1/overview");
+  if (settings?.showWelcome) return <Navigate to="/welcome" replace />;
   if (state.loading) return <Loading />;
   if (state.error) return <div className="error">{state.error}</div>;
   const d = state.data;
@@ -782,7 +790,8 @@ function Overview() {
         <JobTable items={d.recentJobs} compact />
       </section>
       <div className="inbox-grid">
-        <Inbox title="Needs review" eyebrow="Decide next" items={d.sections.needsReview} href={newMatchesUrl} empty="No new strong matches within easy reach of Den Bosch need a decision."/>
+        <Inbox title="Needs review" eyebrow="Decide next" items={d.sections.needsReview} href={newMatchesUrl(easyQueue)}
+          empty={easyQueue && city ? `No new strong matches within easy reach of ${city} need a decision.` : "No new strong matches need a decision."}/>
         <Inbox title="Saved / preparing" eyebrow="Finish applications" items={d.sections.saved} href="/jobs?view=saved&applicationStage=saved,preparing" empty="Nothing is waiting to be submitted."/>
         <Inbox title="Follow-ups due" eyebrow="Act today" items={d.sections.followUps} href="/applications" empty="No follow-ups are overdue."/>
         <Inbox title="Recently applied" eyebrow="Track progress" items={d.sections.recentlyApplied} href="/applications" empty="No active submitted applications yet."/>
@@ -1089,9 +1098,10 @@ const sourceHealthUrl = (runId?: string) =>
   `/discovery?${new URLSearchParams(runId ? { tab: "sources", run: runId } : { tab: "sources" })}`;
 
 function SearchPerformance() {
+  const { easyQueue, city } = useReviewPreferences();
   const history = useData<{ items: PerformanceRun[] }>("/api/v1/discovery/runs");
   const queue = useData<{ total: number }>(
-    `/api/v1/jobs?${new URLSearchParams({ ...newMatchFilters, eligibility: "eligible", limit: "1" })}`,
+    `/api/v1/jobs?${new URLSearchParams({ ...newMatchFilters(easyQueue), eligibility: "eligible", limit: "1" })}`,
   );
   const runs = (history.data?.items ?? [])
     .filter((run) => run.status === "completed" && (run.time_budget_ms ?? 0) > 0)
@@ -1102,9 +1112,9 @@ function SearchPerformance() {
       <div className="section-heading">
         <div>
           <h2>Ready to review</h2>
-          <span>New strong matches with an easy commute from Den Bosch</span>
+          <span>{easyQueue && city ? `New strong matches with an easy commute from ${city}` : "New strong matches"}</span>
         </div>
-        <Link to={newMatchesUrl}>Open Jobs</Link>
+        <Link to={newMatchesUrl(easyQueue)}>Open Jobs</Link>
       </div>
       {queue.loading ? <Loading /> : queue.error ? <p role="alert">{queue.error}</p>
         : <p><strong>{queue.data?.total}</strong> jobs</p>}
@@ -1308,8 +1318,20 @@ function Discovery(){
   </Page>
 }
 
+function Advanced({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
+  return <>
+    <nav className="advanced-tabs" aria-label="Advanced">
+      <Link to="/employers" aria-current={pathname !== "/analytics" ? "page" : undefined}>Employers</Link>
+      <Link to="/analytics" aria-current={pathname === "/analytics" ? "page" : undefined}>Search Performance</Link>
+    </nav>
+    {children}
+  </>;
+}
+
 export default function AppV2() {
   return (
+    <WorkspaceSettingsProvider>
     <DiscoveryStatusProvider>
     <Routes>
       <Route
@@ -1345,18 +1367,19 @@ export default function AppV2() {
         }
       />
       <Route
-        path="/employers"
+        path="/advanced"
         element={
           <Shell>
-            <EmployersPage />
+            <Advanced><EmployersPage /></Advanced>
           </Shell>
         }
       />
+      <Route path="/employers" element={<Shell><Advanced><EmployersPage /></Advanced></Shell>} />
       <Route
         path="/employers/:id"
         element={
           <Shell>
-            <EmployerDetail />
+            <Advanced><EmployerDetail /></Advanced>
           </Shell>
         }
       />
@@ -1380,17 +1403,20 @@ export default function AppV2() {
           </Shell>
         }
       />
-      <Route path="/analytics" element={<Shell><SearchPerformance /></Shell>} />
+      <Route path="/analytics" element={<Shell><Advanced><SearchPerformance /></Advanced></Shell>} />
       <Route
         path="/settings"
         element={
           <Shell>
-            <LocationSettings />
+            <SettingsPage />
           </Shell>
         }
       />
-      <Route path="*" element={<LegacyApp />} />
+      <Route path="/help" element={<Shell><HelpPage /></Shell>} />
+      <Route path="/welcome" element={<Shell><WelcomePage /></Shell>} />
+      <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
     </DiscoveryStatusProvider>
+    </WorkspaceSettingsProvider>
   );
 }

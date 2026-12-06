@@ -1,6 +1,6 @@
-# Diego Career Ops
+# Career Ops by Diego van den Hoeven
 
-Diego Career Ops is a local-first dashboard for finding, reviewing, and tracking Netherlands job opportunities. It searches public vacancy sources and ATS boards, normalizes results into SQLite, evaluates them against your search profile, and keeps the entire application workflow in one browser interface.
+Career Ops is a local-first alpha dashboard for finding, reviewing, and tracking Data Science and AI jobs in the Netherlands. It searches public vacancy sources and ATS boards, evaluates matches against your search profile, and keeps the application workflow in one browser interface.
 
 The dashboard is the primary product. Command-line tools are available for diagnostics, maintenance, and development, but they are not required for normal use.
 
@@ -14,6 +14,8 @@ The dashboard is the primary product. Command-line tools are available for diagn
 
 ### Install and open the dashboard
 
+Each person should clone the repository into their own folder and run their own dashboard. A dashboard instance uses one local workspace for settings, jobs, notes, and application files.
+
 ```powershell
 cd "Diego career ops version"
 npm install
@@ -21,6 +23,8 @@ npm run dev:api
 ```
 
 Open <http://127.0.0.1:4310>.
+
+On a fresh install, the welcome guide recommends **Custom mode** and helps you pick target roles before opening Discovery. You can skip the guide and reopen it from Settings or Help. Existing dashboards start in **Diego mode** the first time they upgrade.
 
 Keep that PowerShell window open while using the dashboard. Stop the server with `Ctrl+C` when you are finished. The first startup builds both the dashboard and API before serving them from the same local address.
 
@@ -128,7 +132,11 @@ Hired applications appear in the Offer column. Rejected and Withdrawn have separ
 
 For active stages after an employer response, the dashboard recommends a follow-up when the stage has not changed for a while: Screening after 7 business days, either interview stage after 5, Assessment after 7, and Offer after 3. Business days are Monday through Friday in the Europe/Amsterdam time zone. A manual follow-up date takes precedence. A due recommendation can be set as today’s reminder or dismissed until the application changes stage; Applied and closed stages do not receive automatic recommendations.
 
-### Employers
+### Advanced
+
+Open **Advanced** to find **Employers** and **Search Performance**.
+
+#### Employers
 
 Employers shows which organizations have been observed, whether they are hiring in the Netherlands, their known boards and board health, recent vacancies, and stored matches. Employer detail pages separate verified evidence from unknown company attributes.
 
@@ -136,15 +144,15 @@ Employers shows which organizations have been observed, whether they are hiring 
 
 Sources explains where results are coming from and how each source is performing. It includes recent and lifetime yield, acquisition and processing cost, errors, duplicate overlap, Dutch coverage indicators, and source-specific candidate attempts. Use it to distinguish a low-yield source from a source that was never attempted or is temporarily cooling down.
 
-### Analytics
+#### Search Performance
 
-Analytics summarizes stored jobs, employers, discovery failures, duplicate merges, role-family distribution, and provider coverage.
+Search Performance shows jobs ready for review, the output of recent completed discovery runs, and links to source-level evidence.
 
 ### Settings
 
-Settings controls location ranking and commute accessibility from Den Bosch. Saving the page reclassifies stored jobs using the updated location preferences.
+**Diego mode** starts with Diego’s existing search profile and gives you access to its location and commute controls. **Custom mode** starts with a general Data Science and AI profile. Use Settings to choose target roles and skills, set seniority and language preferences, set work arrangements and deal-breakers, and configure preferred cities or commute estimates.
 
-The complete role and eligibility profile lives in [`config/profile.json`](config/profile.json). See [Search profile](#search-profile) before changing it.
+Each mode remembers its saved settings in the local database. Saving a change or switching modes reclassifies jobs when the active search profile changes and preserves your review and application history. If discovery is running, wait for it to finish or cancel it before saving a profile change.
 
 ## Recommended daily workflow
 
@@ -183,13 +191,15 @@ The Discovery page forecasts all four run durations together. Each option report
 
 **Best value** is the shortest duration with at least an 80% chance of finding five fresh strong matches. If no duration reaches that threshold, the option with the strongest marginal yield is selected.
 
-The forecast uses only runs from the expected-reward-per-second generation of adaptive discovery. Completed, partial, interrupted, and failed terminal runs can contribute evidence, but incomplete runs use their actual observed exposure rather than their selected duration. Active runs do not enter training until they finish.
+The forecast uses the last 56 days of timed adaptive discovery history. Completed, partial, interrupted, and failed runs can contribute their observed results and productive search time. Active runs enter training after they finish.
 
-The model accounts for recent run yield per productive minute, time since the previous run, per-source recovery, operational reliability, duplicate pressure, diminishing returns, and Amsterdam-local weekday evidence. Older compatible evidence decays gradually over approximately eight weeks. Weekday effects are deliberately restrained until enough observations exist for that weekday.
+The vacancy battery estimates how many fresh, strong vacancies are available to discover. It uses separate weekday and weekend refill rates calculated from current-profile vacancies with mature posting dates. Evidence begins with the first timed adaptive-scheduler run, so vacancies collected by earlier discovery methods never influence the refill rate. Recent days receive more weight, zero-result days remain in the estimate, and the newest seven posting days wait for late discoveries before contributing.
 
-The dashboard loads one forecast for all four durations, and changing the selection uses the estimates already on the page. Open **How this forecast works** to see the negative binomial model, its inputs, the timing rules, and the starting source priorities. The forecast saved when a run starts is reconciled with the final fresh-strong outcome. The dashboard labels results **Early estimate** until at least 40 reconciled forecasts demonstrate acceptable 80% interval coverage.
+The daily refill arrives linearly from 08:00 through 18:00 Amsterdam time and is zero outside that window. Vacancies age out after seven days. Expected yield is the available count multiplied by the share the run is expected to find. The model assumes sixty productive minutes find half of what remains and estimates productive time from the operation success rate of up to ten recent runs. A run drains the matches it found up to the estimated share it searched, which leaves room for undiscovered vacancies after an unusually large catch.
 
-Waiting advice compares now, 6 hours, 12 hours, and tomorrow. A later time is recommended only when its expected improvement is at least 20% and at least half a match, avoiding false minute-level precision.
+The dashboard loads one forecast for all four durations. **How this forecast works** shows the estimated battery, refill rate, and share found. **How workers are assigned** shows the separate source rankings. The forecast saved at the start of a run is reconciled with the final fresh-strong outcome. The dashboard labels results **Early estimate** until at least 40 reconciled forecasts from completed or partial runs demonstrate acceptable 80% interval coverage.
+
+Waiting advice compares now with the next three 08:00 and 18:00 slots in Amsterdam, assuming no runs in between. It recommends the first later slot that improves expected yield by at least 20% and half a match.
 
 LinkedIn Guest and every enabled JobSpy platform get priority for their first three available pulls. Where possible, those pulls cover different role families, starting with the least recently searched. Current pull sizes are 25 results for LinkedIn Guest, 20 requested results for JobSpy, and 10 candidates for other discovery sources. JobSpy applies its own per-search caps after that request.
 
@@ -211,7 +221,7 @@ All Netherlands vacancies contribute employer and source-health evidence. Full j
 
 ## Search profile
 
-[`config/profile.json`](config/profile.json) defines:
+[`config/profile.json`](config/profile.json) supplies the initial Diego profile and the role vocabulary for the Custom starter. It defines:
 
 - target country and recognized Dutch locations;
 - preferred and acceptable role families;
@@ -220,7 +230,7 @@ All Netherlands vacancies contribute employer and source-health evidence. Full j
 - location preferences and commute categories; and
 - scoring and expiry behavior.
 
-The Settings page is the safest way to change location preferences. For role families and other advanced rules, stop the dashboard, edit `config/profile.json`, validate the configuration, rescore stored jobs, and restart:
+Use **Settings** for day-to-day profile edits. Once you save a mode’s profile in the dashboard, that local copy takes precedence over its starter. If you maintain an installation’s starter profile directly, stop the dashboard before editing the file and run the checks below:
 
 ```powershell
 npm run dev -- doctor
@@ -336,10 +346,10 @@ The dashboard and API bind to `127.0.0.1` by default. Data stays on the machine 
 
 Default storage:
 
-- SQLite database: `data/diego-career-ops.sqlite`
+- SQLite database and saved profile settings: `data/diego-career-ops.sqlite`
 - automatic migration backups: `data/backups`
 - uploaded application documents: managed under the local data directory
-- search profile: `config/profile.json`
+- starter search profile: `config/profile.json`
 
 Override the data locations with `DIEGO_DATA_DIR` or `DIEGO_DB_PATH`. Server binding can be changed with `DIEGO_HOST` or `serve --host`; it remains `127.0.0.1` by default. The Docker configuration uses `0.0.0.0` only inside the container and restricts the published host port separately.
 
@@ -352,6 +362,8 @@ To restore a database backup, stop the dashboard and all collectors first. Move 
 ### `EADDRINUSE: address already in use 127.0.0.1:4310`
 
 Another Diego server is already using port 4310. Usually the dashboard is already running, so open <http://127.0.0.1:4310> instead of starting a second copy. Otherwise, return to the PowerShell window running Diego and press `Ctrl+C`.
+
+If the page still loads after refreshing, a server process may still be running. Use **Help → Restart the dashboard** for steps to identify the process listening on the port and stop the correct instance.
 
 To use another port:
 
@@ -381,7 +393,7 @@ Select **Retry** to request a new forecast. Discovery can start while the foreca
 
 ### Dashboard does not open
 
-- Confirm that the terminal still shows `Diego Career Ops: http://127.0.0.1:4310`.
+- Confirm that the terminal still shows `Career Ops by Diego van den Hoeven: http://127.0.0.1:4310`.
 - Run `npm run dev -- doctor` after stopping the server.
 - Check that no local firewall or security tool is blocking the selected loopback port.
 - Run `npm run build` to surface dashboard or TypeScript build errors.
@@ -451,6 +463,7 @@ The browser uses the local JSON API. The most useful integration endpoints are:
 - `GET /api/v1/enrichment/queue`
 - `POST /api/v1/enrichment/queue/process`
 - `GET|PUT /api/v1/profile`
+- `GET|PUT /api/v1/settings`
 
 Jobs support query filters including `q`, `company`, `roleFamily`, `provider`, `status`, `matchState`, `minScore`, `reviewState`, `applicationStage`, `seniority`, `workArrangement`, `locationAccess`, `sort`, `limit`, and `offset`.
 

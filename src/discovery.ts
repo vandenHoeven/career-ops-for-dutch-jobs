@@ -22,7 +22,7 @@ import { resolveProvider } from "./providers.js";
 import { JOBSPY_SITES, JOBSPY_VERSION, configuredJobSpyCityQuery, configuredJobSpyQueries, jobSpyPreferredCitiesFromProfile } from "./jobspy.js";
 import { linkedInKeywordsFromProfile } from "./linkedin-guest.js";
 import { roleSearches } from "./role-search.js";
-import { ADAPTIVE_SEARCH_COOLDOWN_MS, ADAPTIVE_TARGETED_PULLS, discoveryArmId, validateDiscoveryDuration, type AdaptiveRank, type DiscoveryDurationMinutes } from "./adaptive-discovery.js";
+import { ADAPTIVE_EXPLORATION_PRIOR_MS, ADAPTIVE_SEARCH_COOLDOWN_MS, ADAPTIVE_STRATEGY_VERSION, ADAPTIVE_TARGETED_PULLS, discoveryArmId, validateDiscoveryDuration, type AdaptiveRank, type DiscoveryDurationMinutes } from "./adaptive-discovery.js";
 import type {
   DiscoveryAttempt,
   DiscoveryAttemptResult,
@@ -401,7 +401,7 @@ export function buildTurboDiscoveryPlan(limit:number,sources:DiscoverySource[],s
  return {limit,allocations,sources:planSources,rules:{selectionPolicy:"turbo-tiered",redistribution:"Fast primary feeds run first. Remaining capacity stays with fast feeds when possible, then proven fallbacks run in evidence order until the budget is filled.",candidateMeaning:"A candidate is a job or employer board to investigate; it is not the same as a vacancy."}};
 }
 export async function discoveryPlanForUi(store:Store,limit:number,mode:DiscoveryRunMode="balanced"):Promise<DiscoveryPlan>{
- const sources=prioritySources(store,getDiscoverySources()),plan=mode==="turbo"?buildTurboDiscoveryPlan(limit,sources,store):buildDiscoveryPlan(limit,sources,undefined,store,true),profile=await loadProfile(),rows=store.discoverySourceRows() as any[],health=new Map(rows.map(row=>[row.id,row]));
+ const sources=prioritySources(store,getDiscoverySources()),plan=mode==="turbo"?buildTurboDiscoveryPlan(limit,sources,store):buildDiscoveryPlan(limit,sources,undefined,store,true),profile=await loadProfile(store.db),rows=store.discoverySourceRows() as any[],health=new Map(rows.map(row=>[row.id,row]));
  for(const row of plan.sources)row.lastError=health.get(row.id)?.last_error??undefined;
  const linkedinEnabled=sources.some(source=>source.id==='linkedin-guest');
  if(!linkedinEnabled)plan.sources.push({id:'linkedin-guest',label:'LinkedIn Guest (EXPERIMENTAL)',kind:'job-feed',category:'linkedin',planned:0,enabled:false,status:process.env.DIEGO_ENABLE_LINKEDIN_GUEST==='true'?'unauthorized':'disabled'});
@@ -415,16 +415,19 @@ function adaptiveSourceRows() {
   return withKnownNetherlandsSource(getDiscoverySources().map(({ id, label }) => ({ id, label })), knownNetherlandsSource);
 }
 
-export function adaptiveDiscoveryRunForecast(store: Store, duration: DiscoveryDurationMinutes) {
-  return store.adaptiveForecast(duration, adaptiveSourceRows());
-}
-
 export async function adaptiveDiscoveryPreview(store: Store, durationMinutes: unknown, asOf = Date.now()) {
- const duration=validateDiscoveryDuration(durationMinutes),sourceRows=adaptiveSourceRows(),profile=await loadProfile();
- const { forecast, waitingOptions } = store.adaptiveForecastPreview(duration, sourceRows, asOf);
+ const duration=validateDiscoveryDuration(durationMinutes),sourceRows=adaptiveSourceRows(),profile=await loadProfile(store.db);
+ const { forecast, waitingOptions } = store.adaptiveForecastPreview(duration, asOf);
+ const sources = store.adaptiveArmRanking(sourceRows).slice(0, 12).map(arm => ({...arm, status:"enabled" as const}));
+ const scheduler = {
+   strategyVersion: ADAPTIVE_STRATEGY_VERSION,
+   explorationPriorSeconds: ADAPTIVE_EXPLORATION_PRIOR_MS / 1000,
+   targetedPulls: ADAPTIVE_TARGETED_PULLS,
+   searchCooldownMinutes: ADAPTIVE_SEARCH_COOLDOWN_MS / 60_000,
+ };
  const linkedinOverride=process.env.DIEGO_LINKEDIN_GUEST_KEYWORDS;
  const linkedinQueries=linkedinOverride===undefined?roleSearches(profile).map(search=>search.query):[linkedinOverride];
- return {generatedAt:new Date(asOf).toISOString(),durationMinutes:duration,durations:[5,10,20,30],deadlinePolicy:"Stop launching at the selected time; drain active work for up to 30 seconds.",objective:{label:"New strong Netherlands matches posted within the last 7 days",weights:{"0-7":1,"8-30":0,"31-60":0,older:0,unknown:0}},forecast,waitingOptions,sources:forecast.arms.map(arm=>({...arm,status:"enabled"})),scope:{linkedin:{location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION??"Netherlands",terms:linkedinQueries},jobspy:{platforms:sourceRows.filter(source=>source.id.startsWith("jobspy-")).map(source=>source.id.slice(7)),location:process.env.DIEGO_JOBSPY_LOCATION??"Netherlands",queries:configuredJobSpyQueries(profile)}}};
+ return {generatedAt:new Date(asOf).toISOString(),durationMinutes:duration,durations:[5,10,20,30],deadlinePolicy:"Stop launching at the selected time; drain active work for up to 30 seconds.",objective:{label:"New strong Netherlands matches posted within the last 7 days",weights:{"0-7":1,"8-30":0,"31-60":0,older:0,unknown:0}},forecast,waitingOptions,sources,scheduler,scope:{linkedin:{location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION??"Netherlands",terms:linkedinQueries},jobspy:{platforms:sourceRows.filter(source=>source.id.startsWith("jobspy-")).map(source=>source.id.slice(7)),location:process.env.DIEGO_JOBSPY_LOCATION??"Netherlands",queries:configuredJobSpyQueries(profile)}}};
 }
 function curveBudgets(limit:number):number[]{
  const maximum=Math.max(1000,limit),rawStep=maximum/20,power=10**Math.floor(Math.log10(rawStep)),scaled=rawStep/power,nice=scaled<=1?1:scaled<=2?2:scaled<=2.5?2.5:scaled<=5?5:10,step=Math.max(1,Math.round(nice*power)),values=new Set<number>([1,limit,maximum]);
@@ -603,7 +606,7 @@ export async function discover(
           mode,
         );
     }
-    const profile = await loadProfile(),
+    const profile = await loadProfile(store.db),
       saved = prior?.row,
       counts: Counts = saved
         ? {

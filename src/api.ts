@@ -90,7 +90,7 @@ export function createApi(store = new Store()) {
     } catch (error:any) { return json(response, error?.statusCode??500, { error: error instanceof Error ? error.message : String(error),...(error?.activeRun?{activeRun:error.activeRun}:{}) }); }
   });
   let open=true;
-  void loadProfile().then(async profile=>{await new Promise<void>(resolve=>setTimeout(resolve,250));while(open){const updated=store.backfillLocationAccess(profile,100);if(updated<100)break;await new Promise<void>(resolve=>setTimeout(resolve,25));}}).catch(error=>open&&console.error('Location accessibility backfill failed:',error));
+  void loadProfile(store.db).then(async profile=>{await new Promise<void>(resolve=>setTimeout(resolve,250));while(open){const updated=store.backfillLocationAccess(profile,100);if(updated<100)break;await new Promise<void>(resolve=>setTimeout(resolve,25));}}).catch(error=>open&&console.error('Location accessibility backfill failed:',error));
   server.on('close',()=>{open=false});
   return server;
 }

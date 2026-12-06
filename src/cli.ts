@@ -38,12 +38,12 @@ async function main(): Promise<void> {
     if (command === "rescore") { console.log(JSON.stringify(await rescoreJobs({ store, jobId: flag("--job"), outdatedOnly: args.includes("--outdated-only") }), null, 2)); return; }
     if (command === "enrich") { console.log(JSON.stringify(args.includes("--pending") ? await enrichPendingJobs({store,limit:Number(flag("--limit")??100)}) : await enrichJobs({ store, jobId: flag("--job"), missing: args.includes("--missing") }), null, 2)); return; }
     if (command === "doctor") {
-      const sources = await loadSources(), profile = await loadProfile();
+      const sources = await loadSources(), profile = await loadProfile(store.db);
       await access(resolve(projectRoot, "config/profile.json"));
       console.log(JSON.stringify({ ok: true, node: process.version, databasePath, enabledSources: sources.length, providers: [...new Set(sources.map(source => resolveProvider(source).id))], roleFamilies: Object.keys(profile.roleFamilies) }, null, 2)); return;
     }
   } finally { store.close(); }
-  console.log(`Diego Career Ops\n\nCommands:\n  recall-check [--file PATH] [--live]\n  discover [--limit N] [--workers 1-8] [--mode balanced|fresh|refresh-known|turbo] [--source ID] [--resume] [--retry-failures]\n  discovery-failures [--retryable] [--source ID] [--limit N] [--include-missing] [--history]\n  scan [--provider ID] [--resume]\n  serve [--host 127.0.0.1] [--port 4310]\n  jobs [--search TEXT] [--company NAME] [--provider ID] [--role FAMILY] [--status STATUS]\n  employers [--name TEXT] [--headquarters VALUE] [--provider ID] [--board-status STATUS]\n  coverage\n  sources\n  stats\n  doctor`);
+  console.log(`Career Ops by Diego van den Hoeven\n\nCommands:\n  recall-check [--file PATH] [--live]\n  discover [--limit N] [--workers 1-8] [--mode balanced|fresh|refresh-known|turbo] [--source ID] [--resume] [--retry-failures]\n  discovery-failures [--retryable] [--source ID] [--limit N] [--include-missing] [--history]\n  scan [--provider ID] [--resume]\n  serve [--host 127.0.0.1] [--port 4310]\n  jobs [--search TEXT] [--company NAME] [--provider ID] [--role FAMILY] [--status STATUS]\n  employers [--name TEXT] [--headquarters VALUE] [--provider ID] [--board-status STATUS]\n  coverage\n  sources\n  stats\n  doctor`);
 }
 
 main().catch(error => { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; });

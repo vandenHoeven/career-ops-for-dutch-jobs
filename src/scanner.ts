@@ -18,7 +18,7 @@ export async function scan(options: ScanOptions = {}): Promise<ScanResult> {
   const ownedStore = !options.store;
   const store = options.store ?? new Store();
   try {
-    const profile = await loadProfile();
+    const profile = await loadProfile(store.db);
     const manual = await loadSources();
     const discovered = store.discoveredSources();
     let sources = [...manual, ...discovered].filter((source, index, all) => all.findIndex(other => other.careersUrl === source.careersUrl) === index);

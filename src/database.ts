@@ -6,7 +6,8 @@ import { BENCHMARK_EMPLOYERS, BENCHMARK_VERSION } from "./benchmark.js";
 import { buildTransparentForecast, buildTransparentForecastSeries, type ForecastMode, type ForecastPlanRow, type ForecastSeriesInput, type TransparentForecast } from "./forecast.js";
 import { classifyLocationAccess } from "./locations.js";
 import { jobSearchJoin, jobSearchMatch, migrateJobSearch } from "./job-search.js";
-import { ADAPTIVE_FORECAST_MODEL_VERSION, ADAPTIVE_HISTORY_DAYS, ADAPTIVE_STRATEGY_VERSION, ADAPTIVE_TARGET, buildAdaptiveForecast, buildAdaptiveWaitingOptions, discoveryArmId, rankAdaptiveArms, recencyReward, validateDiscoveryDuration, type AdaptiveCalibration, type AdaptiveEvidence, type AdaptiveForecast, type AdaptiveForecastEvidence, type AdaptiveRank, type AdaptiveRunEvidence } from "./adaptive-discovery.js";
+import { ADAPTIVE_STRATEGY_VERSION, discoveryArmId, rankAdaptiveArms, recencyReward, validateDiscoveryDuration, type AdaptiveEvidence, type AdaptiveRank } from "./adaptive-discovery.js";
+import { ADAPTIVE_FORECAST_MODEL_VERSION, ADAPTIVE_HISTORY_DAYS, ADAPTIVE_TARGET, buildAdaptiveForecast, buildAdaptiveForecastPreview, type AdaptiveCalibration, type AdaptiveForecast, type AdaptiveForecastEvidence, type AdaptiveRunEvidence, type DailySupplyEvidence } from "./adaptive-forecast.js";
 import { followUpRecommendation, manualFollowUpIsDue } from "./follow-up.js";
 import type { ApplicationRecord, ApplicationStage, DiscoveryAttempt, DiscoveryCandidate, DiscoverySourceArm, Employer, JobPosting, JobStatus, LocationAccessAssessment, LocationAccessTier, ProviderId, ReviewState, ScoreLedger, SourceConfig } from "./types.js";
 
@@ -47,10 +48,16 @@ export class Store {
       this.db.prepare('VACUUM INTO ?').run(join(folder,`before-coverage-v1-${Date.now()}.sqlite`));
     }
     this.migrate();
+    this.db.prepare("INSERT OR IGNORE INTO dashboard_profile (id, value) VALUES (1, ?)").run(
+      JSON.stringify({ mode: "diego", onboardingComplete: Boolean(existing), revision: 0 }),
+    );
     migrateJobSearch(this.db);
   }
   migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS dashboard_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS providers (
         id TEXT PRIMARY KEY, experimental INTEGER NOT NULL DEFAULT 0, last_success_at TEXT, last_error_at TEXT, last_error TEXT
       );
@@ -484,12 +491,19 @@ export class Store {
     for(let offset=0;offset<arms.length;offset+=400){const chunk=arms.slice(offset,offset+400),placeholders=chunk.map(()=>'?').join(',');if(!chunk.length)continue;for(const row of this.db.prepare(`SELECT arm_id,SUM(reward) reward FROM discovery_outcomes WHERE arm_id IN (${placeholders}) AND occurred_at>=datetime('now','-56 days') GROUP BY arm_id`).all(...chunk) as any[])rewards.set(String(row.arm_id),Number(row.reward??0));}
     return candidates.map(candidate=>{if(!candidate.boardUrl)return sourceScores.get(candidate.sourceId)??0;const armId=discoveryArmId(candidate),attempt=attempts.get(candidate.boardUrl);return Number(rankAdaptiveArms([{armId,sourceId:candidate.sourceId,label:candidate.company,pulls:Number(attempt?.pulls??0),workerMs:Number(attempt?.worker_ms??0),reward:rewards.get(armId)??0,failures:Number(attempt?.failures??0),duplicates:0,lastAt:attempt?.last_at}])[0]?.score??0);});
   }
-  private adaptiveRunEvidence(): AdaptiveRunEvidence[] {
+  private adaptiveGenerationStart(asOf:number):string|null {
+    const row=this.db.prepare("SELECT MIN(started_at) started_at FROM discovery_runs WHERE mode='adaptive' AND time_budget_ms IS NOT NULL AND started_at<=?").get(new Date(asOf).toISOString()) as any;
+    return row?.started_at?String(row.started_at):null;
+  }
+  private adaptiveRunEvidence(asOf: number,generationStart:string|null): AdaptiveRunEvidence[] {
+    const through = new Date(asOf).toISOString();
+    const historyStart = new Date(asOf - ADAPTIVE_HISTORY_DAYS * 86_400_000).toISOString();
+    const since = generationStart&&generationStart>historyStart?generationStart:historyStart;
     return this.db.prepare(`
       WITH eligible AS MATERIALIZED (
-        SELECT id, started_at, finished_at, duration_ms FROM discovery_runs
-        WHERE metrics_version>=2 AND status IN ('completed','partial','interrupted','failed')
-          AND finished_at IS NOT NULL AND started_at>=datetime('now','-${ADAPTIVE_HISTORY_DAYS} days')
+        SELECT id, started_at, finished_at, duration_ms, time_budget_ms FROM discovery_runs
+        WHERE mode='adaptive' AND metrics_version>=2 AND status IN ('completed','partial','interrupted','failed')
+          AND started_at>=? AND finished_at<=?
       ), attempts AS (
         SELECT a.run_id, COUNT(*) operations,
           SUM(CASE WHEN a.result IN ('timeout','rate-limited','network-error','parse-error','invalid-record') THEN 1 ELSE 0 END) failures
@@ -499,45 +513,75 @@ export class Store {
         FROM eligible e JOIN discovery_source_pulls p ON p.run_id=e.id GROUP BY p.run_id
       ), outcomes AS (
         SELECT o.run_id, SUM(o.reward) fresh_strong
-        FROM eligible e JOIN discovery_outcomes o ON o.run_id=e.id GROUP BY o.run_id
+        FROM eligible e JOIN discovery_outcomes o ON o.run_id=e.id WHERE o.occurred_at<=? GROUP BY o.run_id
       )
-      SELECT e.started_at, e.finished_at, e.duration_ms,
+      SELECT e.started_at, e.finished_at, e.duration_ms, e.time_budget_ms,
         COALESCE(a.operations,0)+COALESCE(p.operations,0) operations,
         COALESCE(a.failures,0)+COALESCE(p.failures,0) failures,
         COALESCE(o.fresh_strong,0) fresh_strong
       FROM eligible e LEFT JOIN attempts a ON a.run_id=e.id LEFT JOIN pulls p ON p.run_id=e.id
         LEFT JOIN outcomes o ON o.run_id=e.id ORDER BY e.started_at
-    `).all() as unknown as AdaptiveRunEvidence[];
+    `).all(since, through, through) as unknown as AdaptiveRunEvidence[];
   }
-  private adaptiveCalibration(): AdaptiveCalibration {
-    const rows=this.db.prepare("SELECT input_json,prediction_json,actual_new_strong FROM discovery_forecasts WHERE model_version=? AND actual_new_strong IS NOT NULL ORDER BY created_at DESC LIMIT 200").all(ADAPTIVE_FORECAST_MODEL_VERSION) as any[];
+  private adaptiveCalibration(asOf: number): AdaptiveCalibration {
+    const rows=this.db.prepare(`
+      SELECT f.input_json, f.prediction_json, f.actual_new_strong
+      FROM discovery_forecasts f JOIN discovery_runs r ON r.id=f.run_id
+      WHERE f.model_version=? AND f.reconciled_at<=? AND f.actual_new_strong IS NOT NULL
+        AND r.status IN ('completed','partial')
+      ORDER BY f.created_at DESC LIMIT 200
+    `).all(ADAPTIVE_FORECAST_MODEL_VERSION, new Date(asOf).toISOString()) as any[];
     let covered=0,usable=0;
     for(const row of rows){try{const input=JSON.parse(row.input_json),prediction=JSON.parse(row.prediction_json),selected=(prediction.durations??[]).find((item:any)=>item.durationMinutes===Number(input.durationMinutes));if(!selected)continue;usable++;const actual=Number(row.actual_new_strong);if(actual>=selected.likelyRange.lower&&actual<=selected.likelyRange.upper)covered++;}catch{/* Ignore pre-schema snapshots. */}}
     const coverage=usable?covered/usable:null;
     return {label:usable>=40&&coverage!==null&&coverage>=.7&&coverage<=.9?'calibrated':'early',samples:usable,coverage80:coverage===null?null:Number(coverage.toFixed(3))};
   }
-  private adaptiveForecastEvidence(sourceRows: Array<{ id: string; label: string }>): AdaptiveForecastEvidence {
-    return { arms: this.adaptiveArmRanking(sourceRows), runs: this.adaptiveRunEvidence(), calibration: this.adaptiveCalibration() };
+  private adaptiveDailySupplyEvidence(asOf:number,generationStart:string|null):DailySupplyEvidence {
+    const dayMs=86_400_000,halfLifeDays=28,through=new Date(asOf).toISOString(),localDay=(time:number)=>{
+      const values=Object.fromEntries(new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/Amsterdam",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(time).filter(part=>part.type!=="literal").map(part=>[part.type,part.value]));
+      return `${values.year}-${values.month}-${values.day}`;
+    },historyDay=localDay(asOf-ADAPTIVE_HISTORY_DAYS*dayMs),generationDay=generationStart?localDay(Date.parse(generationStart)):"",sinceDay=generationDay>historyDay?generationDay:historyDay,lastDay=localDay(asOf-7*dayMs);
+    if(!generationStart)return {weekdayRate:0,weekendRate:0,weekdayDays:0,weekendDays:0,observedVacancies:0,firstDay:null,lastDay:null,halfLifeDays};
+    const firstSeen=this.db.prepare("SELECT MIN(date(first_seen_at)) day FROM jobs WHERE first_seen_at<=?").get(through) as any;
+    const firstDay=String(firstSeen?.day??"")>sinceDay?String(firstSeen.day):sinceDay;
+    if(!firstSeen?.day||firstDay>lastDay)return {weekdayRate:0,weekendRate:0,weekdayDays:0,weekendDays:0,observedVacancies:0,firstDay:null,lastDay:null,halfLifeDays};
+    const rows=this.db.prepare(`
+      SELECT date(posted_at) day,COUNT(*) vacancies FROM jobs
+      WHERE match_state='strong' AND first_seen_at<=? AND posted_at IS NOT NULL
+        AND datetime(posted_at)<=datetime(first_seen_at)
+        AND julianday(first_seen_at)-julianday(posted_at)<=7
+        AND date(posted_at)>=? AND date(posted_at)<=?
+      GROUP BY date(posted_at)
+    `).all(through,firstDay,lastDay) as any[];
+    const counts=new Map(rows.map(row=>[String(row.day),Number(row.vacancies)])),lastAt=Date.parse(`${lastDay}T00:00:00Z`);
+    let weekdayDays=0,weekendDays=0,weekdayWeight=0,weekendWeight=0,weekdayVacancies=0,weekendVacancies=0,observedVacancies=0;
+    for(let time=Date.parse(`${firstDay}T00:00:00Z`);time<=lastAt;time+=dayMs){
+      const day=new Date(time).toISOString().slice(0,10),vacancies=counts.get(day)??0,weight=Math.pow(.5,(lastAt-time)/dayMs/halfLifeDays),weekend=[0,6].includes(new Date(time).getUTCDay());
+      observedVacancies+=vacancies;
+      if(weekend){weekendDays++;weekendWeight+=weight;weekendVacancies+=vacancies*weight;}
+      else{weekdayDays++;weekdayWeight+=weight;weekdayVacancies+=vacancies*weight;}
+    }
+    return {weekdayRate:weekdayWeight?weekdayVacancies/weekdayWeight:0,weekendRate:weekendWeight?weekendVacancies/weekendWeight:0,
+      weekdayDays,weekendDays,observedVacancies,firstDay,lastDay,halfLifeDays};
+  }
+  private adaptiveForecastEvidence(asOf: number): AdaptiveForecastEvidence {
+    const generationStart=this.adaptiveGenerationStart(asOf);
+    return { runs: this.adaptiveRunEvidence(asOf,generationStart), calibration: this.adaptiveCalibration(asOf), dailySupply:this.adaptiveDailySupplyEvidence(asOf,generationStart) };
   }
 
-  adaptiveForecast(durationMinutes: number, sourceRows: Array<{ id: string; label: string }>, asOf = Date.now()): AdaptiveForecast {
-    return buildAdaptiveForecast(validateDiscoveryDuration(durationMinutes), this.adaptiveForecastEvidence(sourceRows), asOf);
+  adaptiveForecast(durationMinutes: number, asOf = Date.now()): AdaptiveForecast {
+    return buildAdaptiveForecast(validateDiscoveryDuration(durationMinutes), this.adaptiveForecastEvidence(asOf), asOf);
   }
 
-  adaptiveForecastPreview(durationMinutes: number, sourceRows: Array<{ id: string; label: string }>, asOf = Date.now()) {
-    const evidence = this.adaptiveForecastEvidence(sourceRows);
-    const forecast = buildAdaptiveForecast(validateDiscoveryDuration(durationMinutes), evidence, asOf);
-    return { forecast, waitingOptions: buildAdaptiveWaitingOptions(forecast, evidence, asOf) };
+  adaptiveForecastPreview(durationMinutes: number, asOf = Date.now()) {
+    return buildAdaptiveForecastPreview(validateDiscoveryDuration(durationMinutes), this.adaptiveForecastEvidence(asOf), asOf);
   }
 
-  adaptiveWaitingForecast(sourceRows: Array<{ id: string; label: string }>, asOf = Date.now()) {
-    return this.adaptiveForecastPreview(10, sourceRows, asOf).waitingOptions;
-  }
-  saveAdaptiveForecastPreview(selectedDuration:number,forecast:any):void{
+  saveAdaptiveForecastPreview(selectedDuration:number,forecast:AdaptiveForecast):void{
     this.db.prepare("INSERT INTO discovery_forecast_previews(created_at,selected_duration,model_version,target,prediction_json) VALUES(?,?,?,?,?)").run(new Date().toISOString(),selectedDuration,ADAPTIVE_FORECAST_MODEL_VERSION,ADAPTIVE_TARGET,JSON.stringify(forecast));
     this.db.prepare("DELETE FROM discovery_forecast_previews WHERE id NOT IN (SELECT id FROM discovery_forecast_previews ORDER BY id DESC LIMIT 1000)").run();
   }
-  saveAdaptiveRunForecast(runId:string,durationMinutes:number,forecast:any):void{
+  saveAdaptiveRunForecast(runId:string,durationMinutes:number,forecast:AdaptiveForecast):void{
     this.db.prepare(`INSERT INTO discovery_forecasts(run_id,created_at,model_version,target,input_json,prediction_json) VALUES(?,?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET created_at=excluded.created_at,model_version=excluded.model_version,target=excluded.target,input_json=excluded.input_json,prediction_json=excluded.prediction_json`).run(runId,new Date().toISOString(),ADAPTIVE_FORECAST_MODEL_VERSION,ADAPTIVE_TARGET,JSON.stringify({durationMinutes,strategyVersion:ADAPTIVE_STRATEGY_VERSION}),JSON.stringify(forecast));
   }
   discoveryTrace(runId:string,after=0,limit=200):unknown {const row=this.db.prepare("SELECT dropped_event_count FROM discovery_runs WHERE id=?").get(runId) as any;if(!row)return undefined;const items=(this.db.prepare("SELECT sequence,occurred_at,level,phase,event_type,source_id,candidate_id,worker_id,message,url,cursor,attempt,http_status,duration_ms,metadata_json FROM discovery_run_events WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ?").all(runId,after,Math.min(Math.max(limit,1),500)) as any[]).map(item=>({...item,metadata:item.metadata_json?JSON.parse(item.metadata_json):null,metadata_json:undefined}));return {items,droppedCount:Number(row.dropped_event_count??0),nextAfter:items.at(-1)?.sequence??after};}
@@ -1070,10 +1114,11 @@ export class Store {
   hasActiveDiscoveryRun():boolean {return Boolean(this.db.prepare("SELECT 1 active FROM discovery_runs WHERE status='running' LIMIT 1").get());}
   activeDiscoverySummary():unknown {const row=this.db.prepare("SELECT id,status,phase,phase_message,started_at,deadline_at,processed_count,new_strong_count,current_concurrency FROM discovery_runs WHERE status='running' ORDER BY started_at DESC LIMIT 1").get() as any;if(!row)return null;return {...row,adaptive:{deadlineAt:row.deadline_at,remainingSeconds:row.deadline_at?Math.max(0,Math.ceil((Date.parse(row.deadline_at)-Date.now())/1000)):null,currentConcurrency:Number(row.current_concurrency??0)}};}
   activeDiscoveryRun():unknown {const row=this.activeDiscoverySummary() as any;return row?this.discoveryRun(row.id):null;}
-  overview(): unknown {
+  overview(easyQueue = true): unknown {
     const list=(where:string)=>this.db.prepare(`SELECT jobs.*,(SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage FROM jobs WHERE ${where} ORDER BY ${recommendationOrder} LIMIT 8`).all();
     const applications=this.applications() as any[];
-    const needsReviewFilter="review_state='new' AND status='active' AND match_state='strong' AND location_access_tier='easy' AND hard_excluded=0 AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id)";
+    const commuteFilter = easyQueue ? " AND location_access_tier='easy'" : "";
+    const needsReviewFilter=`review_state='new' AND status='active' AND match_state='strong'${commuteFilter} AND hard_excluded=0 AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id)`;
     const needsReview=list(needsReviewFilter);
     const saved=list("EXISTS(SELECT 1 FROM applications a WHERE a.job_id=jobs.id AND a.stage IN ('saved','preparing'))");
     const followUps=applications.filter(application => !["hired","rejected","withdrawn"].includes(application.stage) && (manualFollowUpIsDue(application.next_follow_up_at) || application.follow_up_recommendation)).sort((left,right)=>String(left.next_follow_up_at??left.follow_up_recommendation?.due_date).localeCompare(String(right.next_follow_up_at??right.follow_up_recommendation?.due_date))).slice(0,8).map(application=>({...application,id:application.job_id,application_stage:application.stage}));

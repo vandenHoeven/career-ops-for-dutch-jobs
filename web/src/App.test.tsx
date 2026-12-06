@@ -4,10 +4,21 @@ import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
 import App,{countdownSeconds} from "./AppV2";
-import { buildAdaptiveForecast, rankAdaptiveArms } from "../../src/adaptive-discovery.js";
+import { rankAdaptiveArms } from "../../src/adaptive-discovery.js";
+import { buildAdaptiveForecast } from "../../src/adaptive-forecast.js";
 
 const forecastRows=[5,10,20,30].map((durationMinutes,index)=>({durationMinutes,expectedFreshStrongMatches:index+1,likelyRange:{lower:index,upper:index+3,level:.8},probabilityAtLeastOne:50+index*10,probabilityAtLeastFive:10+index*25,expectedPerMinute:.3,marginalMatches:1,marginalPerMinute:.2,bestValue:durationMinutes===20}));
-const preview={durationMinutes:10,durations:[5,10,20,30],deadlinePolicy:"Stop launching at the selected time; drain active work for up to 30 seconds.",objective:{weights:{"0-7":1,"8-30":0,"31-60":0,unknown:0}},forecast:{target:"new-strong-posted-within-7-days",strategyVersion:3,durations:forecastRows,selectedForecast:forecastRows[1],confidence:"early estimate",trainingRuns:8,warnings:["Evidence is still sparse."],reasons:["Last optimized run ended 6 hours ago."],arms:[{armId:"feed:linkedin-guest:embedded",label:"LinkedIn Guest",reason:"Strong recent-match efficiency",evidence:"limited",expectedRewardPerMinute:1.25}]},waitingOptions:[{hours:0,label:"Now",bestDurationMinutes:20,expectedFreshStrongMatches:3,probabilityAtLeastFive:60},{hours:6,label:"In 6 hours",bestDurationMinutes:20,expectedFreshStrongMatches:4,probabilityAtLeastFive:70}],sources:[]};
+const preview = {
+  forecast: {
+    durations: forecastRows, confidence: "early estimate", trainingRuns: 8,
+    battery: { available: 6, dailyRefill: 2 }, warnings: ["Evidence is still sparse."],
+  },
+  waitingOptions: [
+    { hours: 0, startsAt: "2026-11-28T13:00:00.000Z", label: "Now", bestDurationMinutes: 20, expectedFreshStrongMatches: 3, available: 6 },
+    { hours: 4, startsAt: "2026-11-28T17:00:00.000Z", label: "Sat 18:00", bestDurationMinutes: 20, expectedFreshStrongMatches: 4, available: 7 },
+  ],
+  sources: [{ armId: "feed:linkedin-guest:embedded", label: "LinkedIn Guest", reason: "Strong recent-match efficiency", evidence: "limited", expectedRewardPerMinute: 1.25 }],
+};
 
 describe("discovery countdown",()=>{
   it("keeps moving from the deadline when the API fallback is stale",()=>{
@@ -122,10 +133,11 @@ describe("dashboard routes",()=>{
   it("switches durations and opens the algorithm dialog without making another request", async () => {
     const asOf = Date.parse("2026-11-28T13:00:00Z");
     const example = buildAdaptiveForecast(10, {
-      arms: rankAdaptiveArms([{ armId: "source:linkedin-guest", sourceId: "linkedin-guest", label: "LinkedIn Guest", pulls: 8, failures: 1, duplicates: 2, workerMs: 120_000, reward: 3 }], asOf),
       runs: [], calibration: { label: "early", samples: 0, coverage80: null },
     }, asOf);
-    const explained = { ...preview, generatedAt: new Date(asOf).toISOString(), forecast: { ...example, durations: forecastRows.map(row => ({ ...row, effectiveMinutes: row.durationMinutes / 2 })) } };
+    const sources = rankAdaptiveArms([{ armId: "source:linkedin-guest", sourceId: "linkedin-guest", label: "LinkedIn Guest", pulls: 8, failures: 1, duplicates: 2, workerMs: 120_000, reward: 3 }], asOf);
+    const explained = { ...preview, sources, scheduler: { explorationPriorSeconds: 75, targetedPulls: 3, searchCooldownMinutes: 30 },
+      generatedAt: new Date(asOf).toISOString(), forecast: { ...example, durations: forecastRows.map(row => ({ ...row, effectiveMinutes: row.durationMinutes / 2, captureFraction: .5 })) } };
     const requests = vi.fn((input: unknown) => response(String(input).includes("/plan") ? explained : { items: [] }));
     vi.stubGlobal("fetch", requests);
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -142,8 +154,9 @@ describe("dashboard routes",()=>{
       await act(async () => trigger.click());
       expect(dialog.open).toBe(true);
       expect(dialog.textContent).toContain("20 minutes · 3 expected fresh strong matches");
-      expect(dialog.textContent).toContain("Negative binomial count model");
-      expect(dialog.textContent).toContain("8 pulls");
+      expect(dialog.textContent).toContain("Scheduled vacancy battery model");
+      expect(dialog.textContent).toContain("Weekday refill");
+      expect(node.querySelector('[aria-label="Source ranking"] details')?.textContent).toContain("8 pulls");
       expect(document.activeElement?.textContent).toBe("Close");
       await act(async () => { dialog.dispatchEvent(new Event("cancel", { cancelable: true })); });
       expect(dialog.open).toBe(false);
@@ -207,12 +220,17 @@ describe("dashboard routes",()=>{
     expect(startBody).toEqual({durationMinutes:10});expect(node.textContent).toContain("Adaptive processing");expect(node.textContent).toContain("6 adaptive workers");expect(node.textContent).toContain("2 fresh strong matches ≤7 days");expect(node.textContent).toContain("Recent scheduler decisions");expect(node.textContent).toContain("Indeed");await act(async()=>root.unmount());
   });
 
-  it("keeps the discovery banner visible while navigating to Analytics",async()=>{
+  it("keeps the discovery banner visible while navigating through Advanced to Search Performance",async()=>{
     const running={id:"run-global",status:"running",phase:"processing",processed_count:8,new_strong_count:2,adaptive:{remainingSeconds:180}};
     vi.stubGlobal("fetch",vi.fn((input:any)=>{const url=String(input);if(url.includes("/discovery/status"))return response({active:true,run:running});if(url.includes("/api/v1/jobs"))return response({items:[],total:0});if(url.includes("/api/v1/stats"))return response({total:0,companies:0,failures:0,duplicates:0,byRole:[]});if(url.includes("/api/v1/coverage"))return response({byProvider:[]});return response({items:[]})}));
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);const node=document.createElement("div"),root=createRoot(node);await act(async()=>{root.render(<MemoryRouter initialEntries={["/jobs"]}><App/></MemoryRouter>);await new Promise(resolve=>setTimeout(resolve,20))});
     const banner=node.querySelector<HTMLAnchorElement>(".discovery-running-banner")!;expect(banner).toBeTruthy();expect(banner.getAttribute("href")).toBe("/discovery");expect(banner.textContent).toContain("8 processed");expect(banner.textContent).toContain("2 new strong");expect(banner.textContent).not.toContain("Cancel");
-    const analytics=Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href="/analytics"]'))[0];await act(async()=>{analytics.click();await new Promise(resolve=>setTimeout(resolve,20))});expect(node.querySelector("h1")?.textContent).toBe("Search performance");expect(node.querySelector(".discovery-running-banner")?.textContent).toContain("Discovery running");await act(async()=>root.unmount());
+    const advanced=node.querySelector<HTMLAnchorElement>('aside a[href="/advanced"]')!;
+    expect(node.querySelector('aside a[href="/employers"], aside a[href="/analytics"]')).toBeNull();
+    await act(async()=>{advanced.click();await new Promise(resolve=>setTimeout(resolve,20))});
+    expect(node.querySelector('.advanced-tabs a[href="/employers"]')?.textContent).toBe("Employers");
+    const analytics=node.querySelector<HTMLAnchorElement>('.advanced-tabs a[href="/analytics"]')!;
+    await act(async()=>{analytics.click();await new Promise(resolve=>setTimeout(resolve,20))});expect(node.querySelector("h1")?.textContent).toBe("Search performance");expect(node.querySelector(".discovery-running-banner")?.textContent).toContain("Discovery running");await act(async()=>root.unmount());
   });
 
   it("removes the discovery banner after the run finishes",async()=>{

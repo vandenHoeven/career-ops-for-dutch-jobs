@@ -78,7 +78,10 @@ test("loading a plan is read-only and an unavailable forecast still allows disco
     assert.equal(plan.status, 200);
     assert.equal(body.forecast.selectedForecast.durationMinutes, 5);
     assert.ok(Date.parse(body.generatedAt));
-    assert.equal(body.forecast.explanation.algorithm, "Negative binomial count model");
+    assert.equal(body.forecast.explanation.algorithm, "Scheduled vacancy battery model");
+    assert.equal(body.forecast.arms, undefined);
+    assert.ok(Array.isArray(body.sources));
+    assert.ok(body.scheduler.strategyVersion > 0);
     assert.equal(changes(), before);
 
     const post = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durationMinutes: 5 }) };

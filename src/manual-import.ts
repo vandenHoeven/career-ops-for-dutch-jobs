@@ -47,7 +47,7 @@ export async function importVacancyUrl(options: ManualImportOptions) {
     throw Object.assign(new Error("This page did not expose a recognizable vacancy. Check that the link opens a single public job posting."), { statusCode: 422 });
   }
 
-  const profile = await loadProfile();
+  const profile = await loadProfile(options.store.db);
   const scanId = randomUUID();
   options.store.startRun(scanId, "browser");
   try {

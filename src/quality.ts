@@ -8,13 +8,11 @@ import {enrichJob,withEnrichmentSource} from './enrichment.js';
 import {processJob} from './processing.js';
 import {profileFingerprint, SCORING_VERSION} from './scoring.js';
 import {createEnrichmentLimiter} from './enrichment-limiter.js';
-import type {RawJob,FetchContext,ProviderId} from './types.js';
+import type {RawJob,FetchContext,ProfileConfig,ProviderId} from './types.js';
 function raw(row:any):RawJob{const payload=JSON.parse(row.raw_json??'{}');return {countryCode:payload._diegoCountryCode??payload.countryCode,structuredRoleTerms:payload._diegoStructuredRoleTerms,workArrangement:row.work_arrangement,externalId:row.external_id??undefined,company:row.company,title:row.title,location:row.location,description:row.description??undefined,summary:row.summary??undefined,url:row.canonical_url,applyUrl:row.apply_url??undefined,postedAt:row.posted_at??undefined,firstObservedAt:row.provider_first_observed_at??undefined,raw:payload};}
 function allRows(store:Store):any[]{const rows:any[]=[],statement=store.db.prepare("SELECT * FROM jobs WHERE id>? ORDER BY id LIMIT 500");let after="";for(;;){const batch=statement.all(after) as any[];rows.push(...batch);if(batch.length<500)return rows;after=batch.at(-1).id;}}
-export async function rescoreJobs(options:{store?:Store;jobId?:string;outdatedOnly?:boolean}={}):Promise<{updated:number}>{
- const store=options.store??new Store(),owned=!options.store;let updated=0;
- try{
-  const profile = await loadProfile();
+function* rescoreBatches(store: Store, profile: ProfileConfig, options: {jobId?: string; outdatedOnly?: boolean; atomic?: boolean}) {
+  const write = <T>(callback: () => T) => options.atomic ? callback() : store.transaction(callback);
   const boardFor = store.db.prepare('SELECT board_url FROM source_observations WHERE job_id=? AND board_url IS NOT NULL ORDER BY observed_at DESC LIMIT 1');
   const rescoreRow = (row: any) => {
     const board = boardFor.get(row.id);
@@ -24,7 +22,7 @@ export async function rescoreJobs(options:{store?:Store;jobId?:string;outdatedOn
   };
   if (options.jobId) {
     const row = store.db.prepare('SELECT * FROM jobs WHERE id=?').get(options.jobId);
-    if (row) { store.transaction(() => rescoreRow(row)); updated++; }
+    if (row) { write(() => rescoreRow(row)); yield 1; }
   } else {
     const batchSize = 250;
     const outdated = options.outdatedOnly ? 'AND (scoring_version IS NOT ? OR profile_fingerprint IS NOT ?)' : '';
@@ -32,15 +30,14 @@ export async function rescoreJobs(options:{store?:Store;jobId?:string;outdatedOn
     const select = store.db.prepare(`SELECT * FROM jobs WHERE id>? ${outdated} ORDER BY id LIMIT ?`);
     let after = '';
     for (;;) {
-      const rows = store.transaction(() => {
+      const rows = write(() => {
         const batch = select.all(after, ...version, batchSize);
         for (const row of batch) rescoreRow(row);
         return batch;
       });
-      updated += rows.length;
+      yield rows.length;
       if (rows.length < batchSize) break;
       after = String(rows.at(-1)!.id);
-      await yieldToEventLoop();
     }
   }
   if(!options.jobId && !options.outdatedOnly){
@@ -56,11 +53,30 @@ export async function rescoreJobs(options:{store?:Store;jobId?:string;outdatedOn
     store.finishRun(run,'completed');
    }catch(error){store.finishRun(run,'partial');throw error;}
   }
+}
+
+export async function rescoreJobs(options:{store?:Store;jobId?:string;outdatedOnly?:boolean}={}):Promise<{updated:number}>{
+ const store=options.store??new Store(),owned=!options.store;
+ try{
+  const profile = await loadProfile(store.db);
+  let updated = 0;
+  for (const count of rescoreBatches(store, profile, options)) {
+    updated += count;
+    if (count === 250 && !options.jobId) await yieldToEventLoop();
+  }
   return {updated};
  }finally{if(owned)store.close();}
 }
+
+/** Call within the transaction that commits the matching profile. */
+export function reclassifyForProfile(store: Store, profile: ProfileConfig): number {
+  let updated = 0;
+  store.db.exec("UPDATE jobs SET ai_score = NULL WHERE ai_score IS NOT NULL");
+  for (const count of rescoreBatches(store, profile, { atomic: true })) updated += count;
+  return updated;
+}
 export async function enrichJobs(options:{store?:Store;jobId?:string;missing?:boolean}={}):Promise<{processed:number;enriched:number}>{
- const store=options.store??new Store(),owned=!options.store,profile=await loadProfile(),context=createHttpContext({cacheDir:resolve(dataDir,'cache/enrichment'),cacheTtlMs:86400000});let enriched=0,processed=0;
+ const store=options.store??new Store(),owned=!options.store,profile=await loadProfile(store.db),context=createHttpContext({cacheDir:resolve(dataDir,'cache/enrichment'),cacheTtlMs:86400000});let enriched=0,processed=0;
  try{const rows=(options.jobId?[store.job(options.jobId)].filter(Boolean):allRows(store)).filter((row:any)=>!options.missing||!(row.description?.length>=160)).slice(0,100);
   for(const row of rows as any[]){processed++;const started=Date.now(),result=await enrichJob(raw(row),context);
    processJob(result.job,{store,profile,sourceId:row.source_id,provider:row.provider,existingId:row.id,enrichmentStatus:result.status,enrichmentError:result.error,candidate:{sourceId:row.source_id,company:row.company,provider:row.provider}});
@@ -69,7 +85,7 @@ export async function enrichJobs(options:{store?:Store;jobId?:string;missing?:bo
  }finally{if(owned)store.close();}
 }
 export async function enrichPendingJobs(options:{store?:Store;limit?:number;context?:FetchContext;signal?:AbortSignal}={}):Promise<{processed:number;stored:number;skipped:number;failed:number;cancelled:number}>{
- const store=options.store??new Store(),owned=!options.store,profile=await loadProfile(),context=options.context??createHttpContext({cacheDir:resolve(dataDir,'cache/enrichment'),cacheTtlMs:86400000,timeoutMs:15_000,retries:1}),rows=store.pendingEnrichments(Math.min(options.limit??100,100)),run='enrichment-'+randomUUID(),limiter=createEnrichmentLimiter(),signal=options.signal??new AbortController().signal;
+ const store=options.store??new Store(),owned=!options.store,profile=await loadProfile(store.db),context=options.context??createHttpContext({cacheDir:resolve(dataDir,'cache/enrichment'),cacheTtlMs:86400000,timeoutMs:15_000,retries:1}),rows=store.pendingEnrichments(Math.min(options.limit??100,100)),run='enrichment-'+randomUUID(),limiter=createEnrichmentLimiter(),signal=options.signal??new AbortController().signal;
  let stored=0,skipped=0,failed=0,cancelled=0;const affectedRuns=new Set<string>();store.startRun(run,'enrichment');
  try{
   for(let offset=0;offset<rows.length&&!signal.aborted;offset+=2)await Promise.all(rows.slice(offset,offset+2).map(async row=>{

@@ -51,6 +51,8 @@ const coordinates: Record<string, [number, number]> = {
   apeldoorn: [52.2112, 5.9699], leiden: [52.1601, 4.4970], haarlem: [52.3874, 4.6462],
   zwolle: [52.5168, 6.0830], groningen: [53.2194, 6.5665], maastricht: [50.8514, 5.6910]
 };
+export const commuteAnchors = Object.fromEntries(Object.entries(coordinates)
+  .map(([city, [latitude, longitude]]) => [city, { latitude, longitude }]));
 
 const normalized = (value: string) => value.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 const contains = (location: string, city: string) => ` ${normalized(location)} `.includes(` ${normalized(city)} `);

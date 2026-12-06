@@ -19,10 +19,11 @@ export function publicUrl(value:unknown):string {
 export async function inspectVacancy(store:Store,url:string):Promise<any>{
   const existing=store.db.prepare('SELECT * FROM jobs WHERE canonical_url=?').get(url) as any;
   if(existing)return {stage:existing.hard_excluded?'excluded':'retained',jobId:existing.id,matchState:existing.match_state,decisions:store.decisions(existing.id),provenance:store.jobTrace(existing.id)};
-  const profile=await loadProfile(),context=createHttpContext({timeoutMs:20000,retries:0});
+  const context=createHttpContext({timeoutMs:20000,retries:0});
   const html=await context.fetchText(url),jobs=parsePublicPostings(html,url,new URL(url).hostname);
   const same=jobs.filter(j=>canonicalizeUrl(j.url)===url),job=same[0]??(jobs.length===1?jobs[0]:undefined);
   if(!job)return {stage:'unresolved',reason:'No unambiguous public JobPosting could be extracted',observations:store.db.prepare('SELECT source_id,observed_at,match_state,reasons_json,evidence_json FROM job_decisions WHERE canonical_url=? ORDER BY id DESC LIMIT 10').all(url)};
+  const profile=await loadProfile(store.db);
   const run='diagnostic-'+randomUUID();store.startRun(run,'diagnostic');
   try{const result=processJob(job,{store,profile,sourceId:'diagnostic',provider:'browser',scanId:run,candidate:{sourceId:'diagnostic',company:job.company,boardUrl:url,provider:'browser'}});store.finishRun(run,'completed');return {stage:result.decision.retain?'retained':'excluded',jobId:result.id,decision:result.decision};}
   catch(error){store.finishRun(run,'failed');throw error;}
