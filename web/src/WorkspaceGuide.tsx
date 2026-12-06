@@ -18,8 +18,9 @@ export function JobWorkflow() {
 function AlphaNotice() {
   return <section className="evidence-section guide-alpha">
     <h2>Using the alpha</h2>
+    <p><strong>Docker and remote server setups are optional and untested in this alpha.</strong> Run your own local copy using PowerShell to get started.</p>
     <p>Rapid repeated clicks, a busy SQLite database, or an unexpected bug can interrupt a task. Give the app time to finish. If it still looks stuck, refresh and check whether your last action completed before retrying.</p>
-    <p>If SQLite reports a lock or the dashboard stays unresponsive, open <Link to="/help#restart">Restart the dashboard</Link> for steps specific to PowerShell and Docker.</p>
+    <p>If SQLite reports a lock or the dashboard stays unresponsive, open <Link to="/help#restart">Restart the dashboard</Link>.</p>
   </section>;
 }
 
@@ -36,14 +37,15 @@ export function HelpPage() {
       <h2>Restart the dashboard</h2>
       <ol>
         <li>Finish or cancel any discovery run you can still access. Closing the browser tab leaves the local server running.</li>
-        <li>In the PowerShell window that started the dashboard, press <kbd>Ctrl</kbd> + <kbd>C</kbd>. For Docker, run <code>docker compose stop diego</code> from the project folder.</li>
+        <li>In the PowerShell window that started the dashboard, press <kbd>Ctrl</kbd> + <kbd>C</kbd>.</li>
         <li>If the page still loads after a refresh, or the next launch says the port is in use, a server process may still be running. In PowerShell, check who is listening:
           <pre><code>Get-NetTCPConnection -LocalPort 4310 -State Listen | Select-Object LocalAddress, OwningProcess</code></pre>
-          Replace 4310 if you use a different port. Check the process in Task Manager or with <code>Get-Process -Id &lt;OwningProcess&gt;</code>. Once you’ve identified the dashboard process, stop it in Task Manager or run <code>Stop-Process -Id &lt;OwningProcess&gt;</code>. If Docker owns the listener, stop the Compose service.
+          Replace 4310 if you use a different port. Check the process in Task Manager or with <code>Get-Process -Id &lt;OwningProcess&gt;</code>. Once you’ve identified the local dashboard process, stop it in Task Manager or run <code>Stop-Process -Id &lt;OwningProcess&gt;</code>.
         </li>
-        <li>Check that only one dashboard or maintenance process is using the database. Start the dashboard again from the project folder with <code>npm.cmd run dev:api</code> or <code>docker compose up -d</code>, then refresh the page.</li>
+        <li>Check that only one dashboard or maintenance process is using the database. Start the dashboard again from the project folder with <code>npm.cmd run dev:api</code>, then refresh the page.</li>
       </ol>
       <p>Your saved jobs, application notes, attached files, and settings are stored locally and persist across normal restarts.</p>
+      <p><strong>Optional Docker setup (untested).</strong> If you started the dashboard with Docker Compose, the README documents stopping it with <code>docker compose stop diego</code> and starting it again with <code>docker compose up -d</code>.</p>
     </section>
   </>;
 }

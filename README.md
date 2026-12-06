@@ -14,7 +14,9 @@ The dashboard is the primary product. Command-line tools are available for diagn
 
 ### Install and open the dashboard
 
-Each person should clone the repository into their own folder and run their own dashboard. A dashboard instance uses one local workspace for settings, jobs, notes, and application files.
+For alpha testing, use the local PowerShell setup below. Each person should clone the repository into their own folder and run their own dashboard. A dashboard instance uses one local workspace for settings, jobs, notes, and application files.
+
+**Docker and remote server setups are optional and have not been tested for this alpha.** The local setup works without either.
 
 ```powershell
 cd "Diego career ops version"
@@ -34,13 +36,15 @@ For a quick installation check:
 npm run dev -- doctor
 ```
 
-## Docker and private browser access
+## Optional and untested deployment
+
+> **Untested in this alpha.** The Docker Compose, remote server, and private browser access instructions below are for experimentation. Use the [local quick start](#quick-start) to try the dashboard.
 
 Docker packages the Node server, dashboard, Playwright Chromium, and the optional pinned JobSpy runtime together. The Compose setup reuses the existing `data` and `config` directories, so jobs, notes, application documents, backups, and Settings changes remain on the host and survive container replacement.
 
 Use one dashboard instance per database. Press `Ctrl+C` to stop the PowerShell server before starting Docker. Run `docker compose stop diego` before switching back to `npm run dev:api`. Let standalone scans or discovery commands using the same database finish before switching.
 
-### Run with Docker
+### Run with Docker (untested)
 
 Install and start Docker Desktop, then run this from the project directory:
 
@@ -63,7 +67,7 @@ docker compose down
 
 `docker compose down` does not remove the bind-mounted data. Do not delete `data` or `config` unless you deliberately want to delete the corresponding local state. `.env.local` is passed to the container at runtime and is never copied into the image.
 
-### Open it privately from another machine
+### Private browser access from another machine (untested)
 
 For access from the laptop at home or away, install Tailscale on both machines and sign them into the same tailnet. With the container running, start a foreground private HTTPS proxy on the desktop:
 
