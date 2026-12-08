@@ -10,6 +10,7 @@ import { ADAPTIVE_STRATEGY_VERSION, discoveryArmId, rankAdaptiveArms, recencyRew
 import { ADAPTIVE_FORECAST_MODEL_VERSION, ADAPTIVE_HISTORY_DAYS, ADAPTIVE_TARGET, buildAdaptiveForecast, buildAdaptiveForecastPreview, type AdaptiveCalibration, type AdaptiveForecast, type AdaptiveForecastEvidence, type AdaptiveRunEvidence, type DailySupplyEvidence } from "./adaptive-forecast.js";
 import { followUpRecommendation, manualFollowUpIsDue } from "./follow-up.js";
 import { canonicalApplicationUrl } from "./core.js";
+import { applicationEmployerNames, matchApplications, type ApplicationMatch, type ApplicationMatchJob } from "./application-matches.js";
 import type { ExhaustiveCheckpoint } from "./exhaustive-search.js";
 import type { ApplicationRecord, ApplicationStage, DiscoveryAttempt, DiscoveryCandidate, DiscoverySourceArm, Employer, JobPosting, JobStatus, LocationAccessAssessment, LocationAccessTier, ProviderId, ReviewState, ScoreLedger, SourceConfig } from "./types.js";
 
@@ -1181,6 +1182,22 @@ export class Store {
       : recommendationOrder;
     if (match) params.unshift(match);
     return this.db.prepare(`SELECT jobs.*, (SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage FROM jobs ${jobSearchJoin(match, relevance)} ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  }
+  applicationMatches(jobs: ApplicationMatchJob[]): Map<string, ApplicationMatch[]> {
+    if (!jobs.length) return new Map();
+    const applications = this.db.prepare(`
+      SELECT j.id, j.company, j.title, a.stage
+      FROM applications a JOIN jobs j ON j.id = a.job_id
+    `).all() as unknown as Array<ApplicationMatchJob & { stage: ApplicationStage }>;
+    if (!applications.length) return new Map();
+    const aliases = this.db.prepare(`
+      WITH names AS (SELECT value FROM json_each(?))
+      SELECT normalized_name AS name, id AS employer_id FROM employers
+      WHERE normalized_name IN (SELECT value FROM names)
+      UNION ALL SELECT normalized_alias AS name, employer_id FROM employer_aliases
+      WHERE normalized_alias IN (SELECT value FROM names)
+    `).all(JSON.stringify(applicationEmployerNames(jobs, applications))) as Array<{ name: string; employer_id: string }>;
+    return matchApplications(jobs, applications, aliases);
   }
   jobCount(query: JobQuery = {}): number {
     const { clauses, params } = this.jobFilter(query);

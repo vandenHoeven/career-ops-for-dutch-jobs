@@ -65,7 +65,15 @@ export function createDashboardApi(store = new Store()) {
         const settings = await dashboardSettings(store);
         return json(res, 200, store.overview(settings.easyQueue));
       }
-      if (method === "GET" && url.pathname === "/api/v1/jobs") { const query = jobQuery(url); return json(res, 200, { items: (store.jobs(query) as any[]).map(compact), total: store.jobCount(query), limit: query.limit ?? 50, offset: query.offset ?? 0 }); }
+      if (method === "GET" && url.pathname === "/api/v1/jobs") {
+        const query = jobQuery(url);
+        const items = store.jobs(query).map(compact);
+        if (url.searchParams.get("includeApplicationMatches") === "true") {
+          const matches = store.applicationMatches(items);
+          for (const item of items) item.applicationMatches = matches.get(item.id) ?? [];
+        }
+        return json(res, 200, { items, total: store.jobCount(query), limit: query.limit ?? 50, offset: query.offset ?? 0 });
+      }
       const job = url.pathname.match(/^\/api\/v1\/jobs\/([a-f0-9]{24})$/); if (method === "GET" && job) return json(res, 200, detail(required(store, job[1])));
       const trace = url.pathname.match(/^\/api\/v1\/jobs\/([a-f0-9]{24})\/trace$/); if (method === "GET" && trace) { const value = store.jobTrace(trace[1]); return value ? json(res, 200, value) : json(res, 404, { error: "Job not found" }); }
       const review = url.pathname.match(/^\/api\/v1\/jobs\/([a-f0-9]{24})\/review$/); if (method === "PATCH" && review) { required(store, review[1]); const value = await input(req),state=value.state==="ignored"?"declined":value.state; if (!reviews.has(state)) return json(res, 400, { error: "Invalid review state" }); store.updateReviewState(review[1], state); return json(res, 200, detail(required(store, review[1]))); }

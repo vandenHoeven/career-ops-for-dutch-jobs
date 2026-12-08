@@ -6,3 +6,27 @@
 .row-actions {
   white-space: nowrap;
 }
+
+.application-matches {
+  min-width: 165px;
+  max-width: 240px;
+  cursor: default;
+}
+
+.application-matches a {
+  display: block;
+  color: var(--green);
+}
+
+.application-matches a strong {
+  text-decoration: underline;
+}
+
+.application-matches summary {
+  margin-top: 5px;
+  cursor: pointer;
+}
+
+.application-matches details a {
+  margin-top: 6px;
+}

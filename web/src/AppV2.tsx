@@ -11,6 +11,7 @@ import {
   useParams,
 } from "react-router-dom";
 import { api, ApiError, applicationStageMeta, date, stageLabel, stages } from "./api";
+import type { ApplicationMatch } from "../../src/application-matches";
 import "./dense.css";
 import "./action-column.css";
 import SettingsPage from "./SettingsPage";
@@ -154,6 +155,35 @@ const Score = ({ job }: { job: Job }) => (
 const accessMode=(value?:string)=>value==='direct-train'?'direct train':value==='train-transfer'?'train + transfer':value==='bus'?'bus':'car-oriented';
 const accessLabel=(job:Job)=>{const access=job.locationAccess;if(!access)return 'Unknown';const details=[access.tier[0].toUpperCase()+access.tier.slice(1)];if(access.mode)details.push(accessMode(access.mode));if(access.publicTransportMinutes!==undefined)details.push(`~${access.publicTransportMinutes} min`);return details.join(' · ')};
 
+function ApplicationMatchCell({ matches, returnTo, onOpen }: {
+  matches: ApplicationMatch[];
+  returnTo: string;
+  onOpen: () => void;
+}) {
+  const [first, ...others] = matches;
+  if (!first) return <td>—</td>;
+  const matchLink = (match: ApplicationMatch) => {
+    const employerLabel = match.employerMatch === "group" ? "Same company group" : "Same employer";
+    return (
+      <Link key={match.id} to={`/jobs/${match.id}`} state={{ returnTo }} onClick={onOpen}>
+        <strong>{match.sameTitle ? "Potential duplicate job" : employerLabel}</strong>
+        <small>{match.title} · {match.company} · {stageLabel(match.stage)}</small>
+      </Link>
+    );
+  };
+  return (
+    <td className="application-matches" onClick={event => event.stopPropagation()}>
+      {matchLink(first)}
+      {others.length > 0 && (
+        <details>
+          <summary>+{others.length} more</summary>
+          {others.map(matchLink)}
+        </details>
+      )}
+    </td>
+  );
+}
+
 function JobTable({
   items,
   reload,
@@ -171,6 +201,10 @@ function JobTable({
 }) {
   const navigate = useNavigate();
   const location = useLocation();
+  const rememberRow = (id: string) => {
+    sessionStorage.setItem("jobs:focus", id);
+    if (returnTo) sessionStorage.setItem(`jobs:scroll:${location.search}`, String(window.scrollY));
+  };
   const mutate = async (
     event: React.MouseEvent,
     job: Job,
@@ -197,6 +231,7 @@ function JobTable({
             {selected&&<th><input aria-label="Select all visible jobs" type="checkbox" checked={items.length>0&&items.every(job=>selected.has(job.id))} onChange={e=>{const next=new Set(selected);items.forEach(job=>e.target.checked?next.add(job.id):next.delete(job.id));onSelected?.(next)}}/></th>}
             <th>Score</th>
             <th>Role / company</th>
+            {!compact && <th>Potential duplicate job</th>}
             <th>Location / mode</th>
             {!compact && (
               <>
@@ -215,7 +250,7 @@ function JobTable({
               key={job.id}
               data-job-id={job.id}
               tabIndex={-1}
-              onClick={() => {sessionStorage.setItem("jobs:focus",job.id);navigate(`/jobs/${job.id}`,{state:{returnTo:returnTo??location.pathname+location.search}})}}
+              onClick={() => {rememberRow(job.id);navigate(`/jobs/${job.id}`,{state:{returnTo:returnTo??location.pathname+location.search}})}}
             >
               {selected&&<td onClick={e=>e.stopPropagation()}><input aria-label={`Select ${job.title}`} type="checkbox" checked={selected.has(job.id)} onChange={e=>{const next=new Set(selected);e.target.checked?next.add(job.id):next.delete(job.id);onSelected?.(next)}}/></td>}
               <td>
@@ -226,6 +261,7 @@ function JobTable({
                 <small>{job.company}</small><span className={`match-label ${job.match_state==='possible'?'possible':'strong'}`}>{job.hard_excluded?'Excluded':job.match_state==='possible'?job.confirmedFit?'Confirmed fit':'Possible match':'Strong match'}</span>
                 {job.matchedFrom && job.matchedFrom !== 'title' && <small title="This role qualified through evidence beyond its title; the points ledger explains the confidence deduction.">{job.matchedFrom} match · {job.matchConfidence} confidence</small>}
               </td>
+              {!compact && <ApplicationMatchCell matches={job.applicationMatches ?? []} returnTo={returnTo ?? "/jobs"} onOpen={() => rememberRow(job.id)} />}
               <td>
                 {job.location || "Location unconfirmed"}
                 <small>{job.work_arrangement || "unknown mode"}</small>
@@ -296,9 +332,25 @@ function Jobs() {
   if(locationAccess==="all")query.delete("locationAccess");else query.set("locationAccess",locationAccess);
   if(reviewState===null&&newMatches)query.set("reviewState","new");else if(reviewState==="all")query.delete("reviewState");
   query.set("matchState",["", "eligible"].includes(matchState)?"all":matchState);query.set("eligibility",["excluded","all"].includes(matchState)?"all":"eligible");query.set("limit",String(limit));query.set("offset",String(offset));
+  query.set("includeApplicationMatches", "true");
   const state=useData<any>(`/api/v1/jobs?${query}`);
   useEffect(()=>{sessionStorage.setItem("jobs:selected",JSON.stringify([...selected]));sessionStorage.setItem("jobs:loaded",String(loaded))},[selected,loaded]);
-  useEffect(()=>{if(state.loading)return;const saved=Number(sessionStorage.getItem(`jobs:scroll:${location.search}`)??0),focused=sessionStorage.getItem("jobs:focus");if(!navigator.userAgent.includes("jsdom"))requestAnimationFrame(()=>{scrollTo(0,saved);if(focused)(document.querySelector(`[data-job-id="${focused}"]`) as HTMLElement|null)?.focus({preventScroll:true})});return()=>sessionStorage.setItem(`jobs:scroll:${location.search}`,String(scrollY))},[location.search,state.loading]);
+  useEffect(() => {
+    if (state.loading || navigator.userAgent.includes("jsdom")) return;
+    const key = `jobs:scroll:${location.search}`;
+    const saved = Number(sessionStorage.getItem(key) ?? 0);
+    const focused = sessionStorage.getItem("jobs:focus");
+    const frame = requestAnimationFrame(() => {
+      scrollTo(0, saved);
+      if (focused) document.querySelector<HTMLElement>(`[data-job-id="${focused}"]`)?.focus({ preventScroll: true });
+    });
+    const saveScroll = () => sessionStorage.setItem(key, String(scrollY));
+    window.addEventListener("scroll", saveScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", saveScroll);
+    };
+  }, [location.search, state.loading]);
   const toggle=(key:string,value:string,current:string[])=>update({[key]:current.includes(value)?current.filter(x=>x!==value).join(","):[...current,value].join(",")});
   const toggleReview=(value:string)=>{const next=reviewStates.includes(value)?reviewStates.filter(item=>item!==value):[...reviewStates,value];update({reviewState:next.join(",")||"all"})};
   const bulk=async(action:string)=>{if(!selected.size)return;const rows=(state.data?.items??[]).filter((row:Job)=>selected.has(row.id));if(["declined","archived"].includes(action)&&rows.some((row:Job)=>row.application_stage&&!['saved','preparing'].includes(row.application_stage))){alert("Submitted applications must be Withdrawn from Applications; they cannot be declined or archived.");return}if(selected.size>1&&!confirm(`${action} ${selected.size} jobs?`))return;await Promise.all([...selected].map(id=>action==="save"?api(`/api/v1/jobs/${id}/application`,{method:"PUT",body:JSON.stringify({stage:"saved"})}):api(`/api/v1/jobs/${id}/review`,{method:"PATCH",body:JSON.stringify({state:action})})));setSelected(new Set());state.reload()};

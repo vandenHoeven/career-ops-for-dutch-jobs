@@ -56,6 +56,62 @@ test("dashboard API validates review and application writes", async () => {
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("Jobs can link employer matches to the application board without title-only flags", async () => {
+  const store = new Store(":memory:");
+  store.startRun("matches");
+  const addJob = (number: number, company: string, title: string) => {
+    const id = number.toString(16).padStart(24, "0");
+    const url = `https://example.com/jobs/${number}`;
+    const seen = new Date().toISOString();
+    store.upsertJob({
+      id, company, title, provider: "greenhouse", sourceId: "fixture", location: "Amsterdam",
+      description: "", url, canonicalUrl: url, workArrangement: "hybrid", roleFamily: "data-science",
+      matchEvidence: { roleFamily: "data-science", roleTerm: "data analyst", locationTerm: "amsterdam" },
+      firstSeenAt: seen, lastSeenAt: seen, status: "active", raw: {},
+    }, id, "matches");
+    return id;
+  };
+  const tracked = addJob(1, "Capgemini B.V.", "Data Analyst");
+  const otherRole = addJob(2, "Capgemini", "Senior Data Analyst");
+  const group = addJob(3, "Sogeti Nederland", "Data Analyst");
+  const unrelated = addJob(4, "Example Employer", "Data Analyst");
+  const exact = addJob(5, "Capgemini", "Data-Analyst");
+  const groupOtherRole = addJob(6, "Sogeti", "Data Engineer");
+  const alias = addJob(7, "Capgemini NL", "Data Analyst");
+  const placeholder = addJob(8, "Careers", "Data Analyst");
+  store.upsertApplication(tracked, { stage: "rejected" });
+  store.upsertApplication(otherRole, { stage: "saved" });
+  store.upsertApplication(addJob(9, "Careers", "Senior Data Analyst"), { stage: "saved" });
+  store.upsertEmployer({ company: "Capgemini", domain: "capgemini.com", sourceId: "fixture" }, "employer", "capgemini", 0);
+  store.upsertEmployer({ company: "Capgemini NL", domain: "capgemini.com", sourceId: "fixture" }, "alias", "capgemini nl", 0);
+
+  const server = createDashboardApi(store);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    const url = `http://127.0.0.1:${address.port}/api/v1/jobs?matchState=all&eligibility=all`;
+    const list = await (await fetch(url + "&includeApplicationMatches=true")).json();
+    const matches = (id: string) => list.items.find((item: any) => item.id === id).applicationMatches;
+    assert.deepEqual(matches(exact).map(({ id, employerMatch, sameTitle, stage }: any) => [id, employerMatch, sameTitle, stage]), [
+      [tracked, "employer", true, "rejected"], [otherRole, "employer", false, "saved"],
+    ]);
+    assert.equal(matches(alias)[0].employerMatch, "employer");
+    assert.equal(matches(group)[0].employerMatch, "group");
+    assert.equal(matches(group)[0].sameTitle, true);
+    assert.ok(matches(groupOtherRole).every((match: any) => match.employerMatch === "group" && !match.sameTitle));
+    assert.deepEqual(matches(tracked).map((match: any) => match.id), [otherRole]);
+    assert.deepEqual(matches(unrelated), []);
+    assert.deepEqual(matches(placeholder), []);
+    const baseline = await (await fetch(url)).json();
+    assert.equal(baseline.total, list.total);
+    assert.ok(!("applicationMatches" in baseline.items[0]));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+  }
+});
+
 test("dashboard startup recovers an orphaned discovery as interrupted",async()=>{
   const dir=mkdtempSync(join(tmpdir(),"diego-dashboard-recovery-")),store=new Store(join(dir,"test.sqlite"));store.claimTimedDiscoveryRun("orphan",300_000);const server=createDashboardApi(store);await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));const address=server.address();if(!address||typeof address==="string")throw new Error("No address");
   try{const status:any=await (await fetch(`http://127.0.0.1:${address.port}/api/v1/discovery/status`)).json(),row=store.db.prepare("SELECT status,phase FROM discovery_runs WHERE id='orphan'").get() as any;assert.deepEqual(status,{active:false,run:null});assert.equal(row.status,"interrupted");assert.equal(row.phase,"cancelled");}

@@ -32,6 +32,59 @@ const response=(value:any,status=200)=>Promise.resolve({ok:status>=200&&status<3
 describe("dashboard routes",()=>{
   for(const [path,label] of [["/","Overview"],["/jobs","Jobs"],["/applications","Applications"],["/employers","Employers"],["/discovery?tab=sources","Source health"],["/discovery","Discovery"],["/analytics","Search performance"],["/settings","Settings"]])it(`renders ${label}`,()=>{vi.stubGlobal("fetch",vi.fn(()=>new Promise(()=>{})));const html=renderToString(<MemoryRouter initialEntries={[path]}><App/></MemoryRouter>);expect(html).toContain("Diego");expect(html).toContain(label)});
 
+  it.each(["paged", "continuous"])("opens a matching application and restores the %s Jobs list", async mode => {
+    const tracked = { id: "tracked", company: "Example", title: "Data Analyst", stage: "rejected" };
+    const other = { ...tracked, id: "other", title: "Data Engineer", stage: "saved" };
+    const job = {
+      id: "discovered", company: "Example B.V.", title: "Data Analyst",
+      applicationMatches: [
+        { ...tracked, employerMatch: "employer", sameTitle: true },
+        { ...other, employerMatch: "employer", sameTitle: false },
+      ],
+    };
+    const fetch = vi.fn((path: string) => {
+      if (path.startsWith("/api/v1/jobs?")) return response({ items: [job], total: 70 });
+      if (path === "/api/v1/jobs/tracked") return response({ ...tracked, application: { stage: tracked.stage } });
+      if (path === "/api/v1/jobs/tracked/trace") return response({ dates: [], observations: [], enrichmentEvents: [] });
+      return response({ items: [] });
+    });
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const node = document.createElement("div"), root = createRoot(node);
+    try {
+      const path = "/jobs?view=active&company=Example&" + (mode === "continuous" ? "size=continuous" : "page=1");
+      sessionStorage.removeItem("jobs:loaded");
+      await act(async () => root.render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>));
+      if (mode === "continuous") {
+        const more = Array.from(node.querySelectorAll("button")).find(button => button.textContent === "Load 50 more")!;
+        await act(async () => more.click());
+      }
+      const cell = node.querySelector(".application-matches")!;
+      expect(cell.querySelector("summary")?.textContent).toBe("+1 more");
+      await act(async () => cell.querySelector("summary")!.click());
+      expect(cell.querySelector("details")?.open).toBe(true);
+      expect(cell.querySelector('a[href="/jobs/other"]')?.textContent).toContain("Same employer");
+      const link = cell.querySelector<HTMLAnchorElement>('a[href="/jobs/tracked"]')!;
+      expect(link.textContent).toContain("Potential duplicate job");
+      expect(link.textContent).toContain("Rejected");
+      await act(async () => link.click());
+      expect(fetch.mock.calls.some(([path]) => path === "/api/v1/jobs/discovered")).toBe(false);
+      expect(node.textContent).toContain("Status history");
+      const back = Array.from(node.querySelectorAll("button")).find(button => button.textContent?.includes("Back"))!;
+      await act(async () => back.click());
+      if (mode === "paged") expect(node.textContent).toContain("Page 2 of 2");
+      const listRequest = fetch.mock.calls.filter(([path]) => path.startsWith("/api/v1/jobs?")).at(-1)![0];
+      expect(listRequest).toContain("company=Example");
+      expect(listRequest).toContain("includeApplicationMatches=true");
+      expect(listRequest).toContain(mode === "continuous" ? "limit=100" : "offset=50");
+      expect(sessionStorage.getItem("jobs:focus")).toBe(job.id);
+    } finally {
+      await act(async () => root.unmount());
+      sessionStorage.removeItem("jobs:loaded");
+      sessionStorage.removeItem("jobs:focus");
+    }
+  });
+
   it("compares timed runs and opens the selected source breakdown", async () => {
     const older = { id: "old", started_at: "2026-11-20T10:00:00Z", status: "completed",
       time_budget_ms: 300_000, duration_ms: 240_000, useful_match_count: 2, new_strong_count: 3, metrics_version: 1 };
