@@ -7,6 +7,7 @@ import {createHttpContext} from './http.js';
 import {enrichJob,withEnrichmentSource} from './enrichment.js';
 import {processJob} from './processing.js';
 import {profileFingerprint, SCORING_VERSION} from './scoring.js';
+import { evaluateJob } from "./core.js";
 import {createEnrichmentLimiter} from './enrichment-limiter.js';
 import type {RawJob,FetchContext,ProfileConfig,ProviderId} from './types.js';
 function raw(row:any):RawJob{const payload=JSON.parse(row.raw_json??'{}');return {countryCode:payload._diegoCountryCode??payload.countryCode,structuredRoleTerms:payload._diegoStructuredRoleTerms,workArrangement:row.work_arrangement,externalId:row.external_id??undefined,company:row.company,title:row.title,location:row.location,description:row.description??undefined,summary:row.summary??undefined,url:row.canonical_url,applyUrl:row.apply_url??undefined,postedAt:row.posted_at??undefined,firstObservedAt:row.provider_first_observed_at??undefined,raw:payload};}
@@ -84,16 +85,28 @@ export async function enrichJobs(options:{store?:Store;jobId?:string;missing?:bo
   }return {processed,enriched};
  }finally{if(owned)store.close();}
 }
-export async function enrichPendingJobs(options:{store?:Store;limit?:number;context?:FetchContext;signal?:AbortSignal}={}):Promise<{processed:number;stored:number;skipped:number;failed:number;cancelled:number}>{
- const store=options.store??new Store(),owned=!options.store,profile=await loadProfile(store.db),context=options.context??createHttpContext({cacheDir:resolve(dataDir,'cache/enrichment'),cacheTtlMs:86400000,timeoutMs:15_000,retries:1}),rows=store.pendingEnrichments(Math.min(options.limit??100,100)),run='enrichment-'+randomUUID(),limiter=createEnrichmentLimiter(),signal=options.signal??new AbortController().signal;
+export async function enrichPendingJobs(options:{store?:Store;limit?:number;context?:FetchContext;signal?:AbortSignal;window?:{runId:string;asOf:string;profile:import("./types.js").ProfileConfig}}={}):Promise<{processed:number;stored:number;skipped:number;failed:number;cancelled:number}>{
+ const store=options.store??new Store(),owned=!options.store,profile=options.window?.profile??await loadProfile(store.db),context=options.context??createHttpContext({cacheDir:resolve(dataDir,'cache/enrichment'),cacheTtlMs:86400000,timeoutMs:15_000,retries:1}),rows=store.pendingEnrichments(Math.min(options.limit??100,100),options.window),run='enrichment-'+randomUUID(),limiter=createEnrichmentLimiter(),signal=options.signal??new AbortController().signal;
  let stored=0,skipped=0,failed=0,cancelled=0;const affectedRuns=new Set<string>();store.startRun(run,'enrichment');
+ const campaignProfiles = new Map<string,typeof profile>();
  try{
   for(let offset=0;offset<rows.length&&!signal.aborted;offset+=2)await Promise.all(rows.slice(offset,offset+2).map(async row=>{
-   try{const started=Date.now(),job=JSON.parse(row.job_json) as RawJob,candidate=JSON.parse(row.candidate_json),activeContext:FetchContext={fetchJson:(url,init)=>context.fetchJson(url,{...init,signal:init?.signal?AbortSignal.any([init.signal,signal]):signal}),fetchText:(url,init)=>context.fetchText(url,{...init,signal:init?.signal?AbortSignal.any([init.signal,signal]):signal})},result=await limiter(job.url,signal,()=>enrichJob(withEnrichmentSource(job,candidate),activeContext));
+   try{const started=Date.now(),job=JSON.parse(row.job_json) as RawJob,candidate=JSON.parse(row.candidate_json),activeContext:FetchContext={fetchJson:(url,init)=>context.fetchJson(url,{...init,signal:init?.signal?AbortSignal.any([init.signal,signal]):signal}),fetchText:(url,init)=>context.fetchText(url,{...init,signal:init?.signal?AbortSignal.any([init.signal,signal]):signal})},result=await limiter(job.url,signal,()=>enrichJob(withEnrichmentSource(job,candidate),activeContext,Boolean(candidate.publicationDateNeeded)));
     if(signal.aborted){cancelled++;return;}
     const prior=store.db.prepare('SELECT id FROM jobs WHERE canonical_url=?').get(job.url) as any;
+    let jobProfile = profile;
+    if (!options.window && row.discovery_run_id) {
+      const campaignId = String(row.discovery_run_id);
+      if (!campaignProfiles.has(campaignId)) {
+        const checkpoint = store.db.prepare("SELECT exhaustive_json FROM discovery_runs WHERE id=? AND mode='exhaustive'").get(campaignId)?.exhaustive_json;
+        campaignProfiles.set(campaignId,typeof checkpoint==="string" ? JSON.parse(checkpoint).profile : profile);
+      }
+      jobProfile = campaignProfiles.get(campaignId) ?? profile;
+    }
     const processed=processJob(result.job,{store,profile,sourceId:candidate.sourceId,provider:candidate.provider??'browser',scanId:run,existingId:prior?.id,discoveryRunId:row.discovery_run_id,boardUrl:candidate.boardUrl,candidate,employerId:row.employer_id,enrichmentStatus:result.status,enrichmentError:result.error});
-    if(row.discovery_run_id&&processed.id)store.recordDiscoveryOutcome(row.discovery_run_id,processed.id,candidate,processed.job.postedAt,{matchState:processed.decision.matchState});
+    if(row.discovery_run_id&&processed.id)store.recordDiscoveryOutcome(row.discovery_run_id,processed.id,candidate,processed.job.postedAt,{
+      matchState:jobProfile===profile ? processed.decision.matchState : evaluateJob(processed.job,jobProfile).matchState,
+    });
     if(processed.id)store.recordEnrichment(processed.id,result.status,job.url,result.error,Date.now()-started);
     if(result.status==='unavailable'||result.status==='failed'&&result.retryable===false){store.finishQueuedEnrichment(row.id,'terminal',result.error);failed++;}
     else if(result.status==='failed'){store.finishQueuedEnrichment(row.id,'failed',result.error,result.retryAfterMs);failed++;}
@@ -101,7 +114,7 @@ export async function enrichPendingJobs(options:{store?:Store;limit?:number;cont
     if(row.discovery_run_id)affectedRuns.add(row.discovery_run_id);
    }catch(error){if(signal.aborted){cancelled++;return;}failed++;store.finishQueuedEnrichment(row.id,'failed',error instanceof Error?error.message:String(error));if(row.discovery_run_id)affectedRuns.add(row.discovery_run_id);}
   }));
-  for(const runId of affectedRuns)store.reconcileDiscoveryForecast(runId);
+  for(const runId of affectedRuns){store.updateExhaustiveYield(runId);store.reconcileDiscoveryForecast(runId);}
   store.finishRun(run,signal.aborted?'partial':failed?'partial':'completed');return {processed:rows.length-cancelled,stored,skipped,failed,cancelled};
  }finally{if(owned)store.close();}
 }

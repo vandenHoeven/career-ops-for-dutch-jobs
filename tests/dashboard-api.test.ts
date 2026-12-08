@@ -110,6 +110,36 @@ test("loading a plan is read-only and an unavailable forecast still allows disco
   }
 });
 
+test("dashboard starts and resumes an Exhaustive Search with the same run ID",async t=>{
+  const store = new Store(":memory:");
+  const start = t.mock.method(DiscoveryWorkerManager.prototype,"start",()=>{});
+  const server = createDashboardApi(store);
+  try {
+    await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+    const address = server.address();
+    assert.ok(address && typeof address!=="string");
+    const base = `http://127.0.0.1:${address.port}/api/v1/discovery`;
+    const post = (body:object) => fetch(base,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+    const create = await post({mode:"exhaustive"});
+    assert.equal(create.status,202);
+    const initial = await create.json();
+    assert.equal(initial.durationMinutes,60);
+    assert.deepEqual(start.mock.calls[0].arguments,[initial.id,60,"exhaustive",false]);
+    const first = store.db.prepare("SELECT started_at,mode FROM discovery_runs WHERE id=?").get(initial.id);
+    assert.equal(first?.mode,"exhaustive");
+    store.interruptDiscoveryRun(initial.id);
+    const resume = await post({mode:"exhaustive",resumeId:initial.id,durationMinutes:30});
+    assert.equal(resume.status,202);
+    assert.equal((await resume.json()).id,initial.id);
+    assert.deepEqual(start.mock.calls[1].arguments,[initial.id,30,"exhaustive",true]);
+    assert.equal(store.db.prepare("SELECT started_at FROM discovery_runs WHERE id=?").get(initial.id)?.started_at,first?.started_at);
+    assert.equal((await post({mode:"exhaustive",resumeId:initial.id})).status,409);
+  } finally {
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    store.close();
+  }
+});
+
 test("dashboard retries stale discovery recovery after SQLite write contention", async t => {
   const dir = mkdtempSync(join(tmpdir(), "diego-dashboard-busy-"));
   const path = join(dir, "test.sqlite");

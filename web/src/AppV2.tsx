@@ -805,7 +805,7 @@ function Inbox({title,eyebrow,items,href,empty}:{title:string;eyebrow:string;ite
   return <section className="inbox-section"><header><div><p>{eyebrow}</p><h2>{title}</h2></div><Link to={href}>View all →</Link></header><div>{items.map(job=><Link className="inbox-row" key={job.id} to={`/jobs/${job.id}`}><Score job={job}/><span><strong>{job.title}</strong><small>{job.company} · {job.follow_up_recommendation?"Recommended follow-up":job.application_stage?stageLabel(job.application_stage):job.review_state}</small></span><b>›</b></Link>)}{!items.length&&<p className="inbox-empty">{empty}</p>}</div></section>
 }
 
-function RunList({ runs }: { runs: any[] }) {
+function RunList({ runs, onResume }: { runs: any[]; onResume?: (id:string)=>void }) {
   return (
     <section className="evidence-section">
       <div className="section-heading">
@@ -821,13 +821,17 @@ function RunList({ runs }: { runs: any[] }) {
               <span className="run-state">
                 {run.display_status || run.status}
               </span>
-              <span>{run.processed_count} / {run.queued_count} queued · {run.mode??"balanced"}</span>
+              <span>{run.processed_count} / {run.queued_count} queued · {run.mode==="exhaustive"?"Exhaustive Search":run.mode??"balanced"}</span>
               <span>{run.time_budget_ms?`${run.time_budget_ms/60000} minutes · ${run.useful_match_count??0} fresh strong (≤7 days) · ${run.new_strong_count??0} strong total`:`${run.new_jobs} new jobs`}</span>
               <span>{run.error_count} errors</span>
               <time>{date(run.started_at)}</time>
             </summary>
             <div className="run-breakdown">
-              <p className="selection-policy"><strong>{run.selection_policy_label}</strong> · requested {run.limit_count}, returned {run.candidates_returned_count??0}, queued {run.queued_count??0}, unfilled {run.unfilled_count??0}</p>
+              {run.mode==="exhaustive" ? <>
+                <ExhaustiveCoverage coverage={run.exhaustive} />
+                {onResume && ["partial","interrupted","failed"].includes(run.status) &&
+                  <button type="button" onClick={()=>onResume(run.id)}>Resume Exhaustive Search</button>}
+              </> : <p className="selection-policy"><strong>{run.selection_policy_label}</strong> · requested {run.limit_count}, returned {run.candidates_returned_count??0}, queued {run.queued_count??0}, unfilled {run.unfilled_count??0}</p>}
               {run.completion_summary&&<p className="completion-summary">{run.completion_summary}</p>}
               <p>
                 {run.status_reasons?.length
@@ -1269,7 +1273,33 @@ function DiscoveryWorkspace() {
   </>;
 }
 
+function ExhaustiveCoverage({coverage}: {coverage?:any}) {
+  if (!coverage) return null;
+  const reason = ({
+    "coverage-complete":"Configured coverage complete",
+    "coverage-limited":"Reached source limits",
+    "likely-saturated":"Likely saturated within accessible results",
+    "budget":"Session budget reached",
+    "blocked":"Outstanding source or vacancy checks",
+    "cancelled":"Search interrupted",
+  } as Record<string,string>)[coverage.stop];
+  return <div className="exhaustive-coverage">
+    {reason && <p><strong>{reason}</strong></p>}
+    <p>{coverage.attempted}/{coverage.total} searches or feeds attempted · {coverage.exhausted} exhausted · {coverage.limited} source limits · {coverage.pending} pending</p>
+    {coverage.knownBoards?.total>0 && <p>{coverage.knownBoards.checked}/{coverage.knownBoards.total} known boards checked</p>}
+    {coverage.directoriesLimited>0 && <p>{coverage.directoriesLimited} directories reached their exploration budget</p>}
+    <p>{coverage.blockedBoards} blocked vacancy or board checks · {coverage.pendingDescriptions} pending descriptions or dates</p>
+    {coverage.unresolvedEvidence>0 && <p>{coverage.unresolvedEvidence} vacancies still lack a description or verified date</p>}
+    <p>Seven-day window ending {date(coverage.asOf)}</p>
+    {coverage.gaps?.length>0 && <details><summary>Source gaps ({coverage.gaps.length})</summary><ul>
+      {coverage.gaps.map((gap:any,index:number)=><li key={index}>{gap.query??gap.source} · {gap.reason}</li>)}
+    </ul></details>}
+  </div>;
+}
+
 function Discovery(){
+  const [discoveryMode,setDiscoveryMode]=useState<"adaptive"|"exhaustive">("adaptive");
+  const [exhaustiveMinutes,setExhaustiveMinutes]=useState(60);
   const [durationMinutes,setDurationMinutes]=useState<number>(10),[starting,setStarting]=useState(false),[startError,setStartError]=useState<string>(),[enrichmentStarting,setEnrichmentStarting]=useState(false),[enrichmentMessage,setEnrichmentMessage]=useState<string>(),[manualUrl,setManualUrl]=useState(""),[manualLoading,setManualLoading]=useState(false),[manualError,setManualError]=useState<string>(),[manualResult,setManualResult]=useState<any>(),[clockNow,setClockNow]=useState(Date.now());
   const {activeRun,announceStarted}=useDiscoveryStatus(),active=activeRun?.id,lastActiveId=useRef<string|undefined>(undefined);
   const preview=useDiscoveryPreview(),history=useData<any>("/api/v1/discovery/runs"),enrichment=useData<any>("/api/v1/enrichment/queue"),run=useData<any>(active?`/api/v1/discovery/runs/${active}`:undefined),activeDetail=run.data?.id===active?run.data:activeRun;
@@ -1277,12 +1307,13 @@ function Discovery(){
   useEffect(()=>{if(!active)return;const timer=setInterval(run.reload,2000);return()=>clearInterval(timer)},[active]);
   useEffect(()=>{if(!active)return;setClockNow(Date.now());const timer=setInterval(()=>setClockNow(Date.now()),1000);return()=>clearInterval(timer)},[active]);
   useEffect(()=>{const timer=setInterval(enrichment.reload,5000);return()=>clearInterval(timer)},[]);
-  const start = async () => {
+  const start = async (resumeId?:string) => {
     if (starting || active) return;
     setStarting(true);
     setStartError(undefined);
     try {
-      const result = await api<any>("/api/v1/discovery", { method: "POST", body: JSON.stringify({ durationMinutes }) });
+      const request = resumeId || discoveryMode==="exhaustive" ? {mode:"exhaustive",durationMinutes:exhaustiveMinutes,resumeId} : {durationMinutes};
+      const result = await api<any>("/api/v1/discovery", { method: "POST", body: JSON.stringify(request) });
       announceStarted(result);
     } catch (error) {
       if (error instanceof ApiError && error.status === 409 && error.data?.activeRun?.id) announceStarted(error.data.activeRun);
@@ -1294,12 +1325,23 @@ function Discovery(){
   const runDueEnrichment=async()=>{setEnrichmentStarting(true);setEnrichmentMessage(undefined);try{const result=await api<any>("/api/v1/enrichment/queue/process",{method:"POST"});setEnrichmentMessage(result.status==="scheduled"?`Starting ${result.eligibleCount} due description${result.eligibleCount===1?"":"s"}.`:result.status==="running"?"Description enrichment is already running.":result.status==="waiting"?"Nothing is due yet; automatic retry remains scheduled.":"No description work is due.");await enrichment.reload()}catch(error){setEnrichmentMessage(error instanceof Error?error.message:String(error))}finally{setEnrichmentStarting(false)}};
   const addManual=async(event:React.FormEvent)=>{event.preventDefault();setManualLoading(true);setManualError(undefined);setManualResult(undefined);try{const result=await api<any>("/api/v1/discovery/manual",{method:"POST",body:JSON.stringify({url:manualUrl,saveToPipeline:true})});setManualResult(result);setManualUrl("");history.reload()}catch(error){setManualError(error instanceof Error?error.message:String(error))}finally{setManualLoading(false)}};
   const adaptive=activeDetail?.adaptive,remaining=countdownSeconds(adaptive?.deadlineAt,Number(adaptive?.remainingSeconds??0),clockNow),totalSeconds=Math.max(1,Number(adaptive?.durationMinutes??durationMinutes)*60),elapsed=Math.max(0,totalSeconds-remaining);
-  return <Page eyebrow="Adaptive collection" title="Discovery" actions={<button className="primary" disabled={!!active||starting} onClick={start}>{starting ? "Starting discovery…" : `Start ${durationMinutes}-minute discovery`}</button>}>
+  return <Page eyebrow="Vacancy search" title="Discovery" actions={<button className="primary" disabled={!!active||starting} onClick={()=>void start()}>{starting ? "Starting discovery…" : discoveryMode==="exhaustive" ? "Start Exhaustive Search" : `Start ${durationMinutes}-minute discovery`}</button>}>
     <div className={`enrichment-status ${enrichment.data?.runnerStatus?.state??"loading"}`}><div className="enrichment-status-head"><span className="enrichment-live-dot"/><div><strong>Description enrichment</strong><p>{enrichment.data?.runnerStatus?.state??"loading"} · {enrichment.data?.summary?.eligibleNow??0} ready · {enrichment.data?.summary?.coolingDown??0} cooling down</p></div><button onClick={runDueEnrichment} disabled={enrichmentStarting||!!active||enrichment.data?.runnerStatus?.state==="running"||enrichment.data?.runnerStatus?.state==="paused"||!(enrichment.data?.summary?.eligibleNow>0)}>{enrichmentStarting?"Starting...":"Run due now"}</button></div>{enrichmentMessage&&<p className="enrichment-message">{enrichmentMessage}</p>}</div>
     <section className="evidence-section adaptive-plan">
-      <DiscoveryForecast preview={preview} durationMinutes={durationMinutes} onDurationChange={setDurationMinutes} disabled={!!active || starting} />
+      <label>Discovery mode <select value={discoveryMode} disabled={!!active||starting}
+        onChange={event=>setDiscoveryMode(event.target.value==="exhaustive"?"exhaustive":"adaptive")}>
+        <option value="adaptive">Adaptive search</option><option value="exhaustive">Exhaustive Search</option>
+      </select></label>
+      {discoveryMode==="exhaustive" ? <div>
+        <label>Session budget <select value={exhaustiveMinutes} disabled={!!active||starting}
+          onChange={event=>setExhaustiveMinutes(Number(event.target.value))}>
+          {[15,30,60,90,120,180].map(minutes=><option key={minutes} value={minutes}>{minutes} minutes</option>)}
+        </select></label>
+        <p>Searches enabled feeds and known employer boards for strong matches posted within seven days. Resume uses the original window.</p>
+      </div> : <DiscoveryForecast preview={preview} durationMinutes={durationMinutes} onDurationChange={setDurationMinutes} disabled={!!active || starting} />}
       {startError&&<div className="error">{startError}</div>}
       {active&&<div className="adaptive-active">
+        <ExhaustiveCoverage coverage={activeDetail?.exhaustive} />
         <div className="run-status"><span className="phase-label">{activeDetail?.phase??"starting"}</span><strong>{activeDetail?.phase_message??"Starting adaptive scheduler…"}</strong><small>{adaptive?.currentConcurrency??4} adaptive workers · deadline {adaptive?.deadlineAt?new Date(adaptive.deadlineAt).toLocaleTimeString("en-NL",{hour:"2-digit",minute:"2-digit"}):"calculating"}</small></div>
         <div className="adaptive-clock"><strong>{Math.floor(remaining/60)}:{String(remaining%60).padStart(2,"0")}</strong><span>{activeDetail?.phase==="draining"||remaining===0?"Draining active work":"remaining"}</span></div>
         <progress value={elapsed} max={totalSeconds}/><button onClick={()=>api(`/api/v1/discovery/runs/${active}/cancel`,{method:"POST"})}>Cancel safely</button>
@@ -1314,7 +1356,7 @@ function Discovery(){
       <form onSubmit={addManual}><input aria-label="Vacancy URL" type="url" required placeholder="https://employer.nl/vacatures/role" value={manualUrl} disabled={manualLoading} onChange={event=>setManualUrl(event.target.value)}/><button className="primary" disabled={manualLoading||!manualUrl.trim()}>{manualLoading?"Importing…":"Add & save"}</button></form>
       {manualError&&<div className="error">{manualError}</div>}{manualResult&&<p className="manual-result">Saved {manualResult.job?.title??manualResult.title??"vacancy"}.</p>}
     </section>
-    {history.loading?<Loading/>:<RunList runs={history.data?.items??[]}/>}
+    {history.loading?<Loading/>:<RunList runs={history.data?.items??[]} onResume={active||starting?undefined:id=>void start(id)}/>}
   </Page>
 }
 

@@ -15,7 +15,8 @@ async function acquire(host:string,limit:number,signal:AbortSignal):Promise<()=>
 
 export async function collectSource(store:Store,source:SourceConfig,context:FetchContext,signal?:AbortSignal,candidate?:DiscoveryCandidate,timeoutMs=45_000):Promise<CollectionResult> {
   const prior=store.collection(source.careersUrl), provider=resolveProvider(source);
-  const cursor=source.cursor??(prior?.state!=='complete'?prior?.cursor:undefined);
+  const cursor=candidate?.exhaustiveCollection ? candidate.exhaustiveCollection.cursor
+    : source.cursor??(prior?.state!=='complete'?prior?.cursor:undefined);
   if(!prior || prior.state==='complete')store.saveCollection(source.careersUrl,source.id,provider.id,{complete:false,count:0,benchmarkId:candidate?.benchmarkId,candidate});
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(new Error('Collection timeout')),timeoutMs);
   const active=signal?AbortSignal.any([signal,controller.signal]):controller.signal;

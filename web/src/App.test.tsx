@@ -220,6 +220,32 @@ describe("dashboard routes",()=>{
     expect(startBody).toEqual({durationMinutes:10});expect(node.textContent).toContain("Adaptive processing");expect(node.textContent).toContain("6 adaptive workers");expect(node.textContent).toContain("2 fresh strong matches ≤7 days");expect(node.textContent).toContain("Recent scheduler decisions");expect(node.textContent).toContain("Indeed");await act(async()=>root.unmount());
   });
 
+  it("starts Exhaustive Search with its own default budget",async()=>{
+    let requestBody:unknown;
+    vi.stubGlobal("fetch",vi.fn((input:unknown,init?:RequestInit)=>{
+      const url = String(input);
+      if (url.endsWith("/api/v1/discovery") && init?.method==="POST") {
+        requestBody=JSON.parse(String(init.body));
+        return response({id:"exhaustive-fixture",status:"starting",mode:"exhaustive"},202);
+      }
+      if (url.includes("/plan")) return new Promise(()=>{});
+      return response(url.endsWith("/status")?{active:false,run:null}:{items:[]});
+    }));
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+    const node=document.createElement("div"),root=createRoot(node);
+    try {
+      await act(async()=>root.render(<MemoryRouter initialEntries={["/discovery"]}><App/></MemoryRouter>));
+      const modes=node.querySelector("select")!;
+      await act(async()=>{
+        modes.value="exhaustive";
+        modes.dispatchEvent(new Event("change",{bubbles:true}));
+      });
+      const start=Array.from(node.querySelectorAll("button")).find(button=>button.textContent==="Start Exhaustive Search")!;
+      await act(async()=>start.click());
+      expect(requestBody).toEqual({mode:"exhaustive",durationMinutes:60});
+    } finally {await act(async()=>root.unmount());}
+  });
+
   it("keeps the discovery banner visible while navigating through Advanced to Search Performance",async()=>{
     const running={id:"run-global",status:"running",phase:"processing",processed_count:8,new_strong_count:2,adaptive:{remainingSeconds:180}};
     vi.stubGlobal("fetch",vi.fn((input:any)=>{const url=String(input);if(url.includes("/discovery/status"))return response({active:true,run:running});if(url.includes("/api/v1/jobs"))return response({items:[],total:0});if(url.includes("/api/v1/stats"))return response({total:0,companies:0,failures:0,duplicates:0,byRole:[]});if(url.includes("/api/v1/coverage"))return response({byProvider:[]});return response({items:[]})}));

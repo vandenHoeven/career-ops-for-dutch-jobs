@@ -18,6 +18,7 @@ test("Greenhouse adapter normalizes a fixture", async () => {
     fetchText: async () => "", fetchJson: async () => ({ jobs: [{ id: 7, title: "Data Scientist", absolute_url: "https://job-boards.greenhouse.io/acme/jobs/7", location: { name: "Amsterdam, Netherlands" }, content: "<p>Build models</p>", updated_at: "2026-01-02" }] }),
   });
   assert.equal(jobs.length, 1); assert.equal(jobs[0].externalId, "7"); assert.equal(jobs[0].description, "Build models");
+  assert.equal(jobs[0].postedAt, undefined);
 });
 
 test("Personio XML includes descriptions and structured evidence",()=>{const jobs=parsePersonioXml(`<workzag-jobs><position><id>42</id><office>Utrecht, Netherlands</office><department>Data</department><name>Decision Scientist</name><jobDescriptions><jobDescription><value><![CDATA[Build <b>optimization</b> models]]></value></jobDescription></jobDescriptions><createdAt>2026-10-01</createdAt><keywords>python, optimization</keywords></position></workzag-jobs>`,"Acme","https://acme.jobs.personio.de");assert.equal(jobs.length,1);assert.match(jobs[0].description??"",/optimization models/);assert.equal(jobs[0].externalId,"42");});

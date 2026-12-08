@@ -5,6 +5,7 @@ import { parsePublicPostings } from './posting-parser.js';
 import type {
   DiscoveryCandidate,
   DiscoverySource,
+  ProfileConfig,
   ProviderId,
   RawJob,
 } from "./types.js";
@@ -383,8 +384,11 @@ const boardDirectory: DiscoverySource = {
   label: "Confirmed public ATS boards",
   license: "Public directory; no attribution required",
   kind: "board-directory",
-  async discover(ctx, cursor, limit) {
-    const all = parseBoardDirectory(await ctx.fetchJson(BOARD_DIRECTORY));
+  async discover(ctx, cursor, limit, window) {
+    const payload = await ctx.fetchJson(BOARD_DIRECTORY);
+    if (window && !Array.isArray(payload)) throw new Error("ATS board directory returned an unexpected listing");
+    const all = parseBoardDirectory(payload);
+    if (window) return {candidates:all.slice(cursor,cursor+limit),nextCursor:Math.min(cursor+limit,all.length),total:all.length};
     const start = all.length ? cursor % all.length : 0;
     return {
       candidates: [...all, ...all].slice(start, start + limit),
@@ -398,11 +402,13 @@ const gigsignal: DiscoverySource = {
   label: "Amsterdam and Netherlands career-page jobs",
   license: "Public read-only API; cache >=30 minutes",
   kind: "job-feed",
-  async discover(ctx, cursor, limit) {
-    const all = parseGigsignal(await ctx.fetchJson(GIGSIGNAL));
+  async discover(ctx, cursor, limit, window) {
+    const payload = await ctx.fetchJson(GIGSIGNAL);
+    if (window && !Array.isArray(payload)) throw new Error("GigSignal returned an unexpected listing");
+    const all = parseGigsignal(payload);
     return {
       candidates: all.slice(cursor, cursor + limit),
-      nextCursor: all.length ? (cursor + limit) % all.length : 0,
+      nextCursor: window ? Math.min(cursor+limit,all.length) : all.length ? (cursor + limit) % all.length : 0,
       total: all.length,
     };
   },
@@ -412,7 +418,7 @@ const government: DiscoverySource = {
   label: "Werken voor Nederland",
   license: "Public Netherlands government vacancies",
   kind: "job-feed",
-  async discover(ctx, cursor, limit) {
+  async discover(ctx, cursor, limit, window) {
     const pageSize = 12,
       candidates: DiscoveryCandidate[] = [],
       seenPages = new Set<string>();
@@ -436,7 +442,7 @@ const government: DiscoverySource = {
       const links = parseWerkenVoorNederlandLinks(listing).slice(offset);
       offset = 0;
       if (!links.length) {
-        if (page === 1)
+        if (page === 1 || (window && total > cursor))
           throw new Error(
             "Werken voor Nederland component contained no vacancy links",
           );
@@ -458,6 +464,8 @@ const government: DiscoverySource = {
       }
       page++;
     }
+    if (window) return {candidates,nextCursor:cursor+candidates.length,total:total||undefined,
+      exhaustedReason: page > 100 ? "provider-cap" : candidates.length < limit ? "end-of-results" : undefined};
     const nextCursor = total
       ? (cursor + candidates.length) % total
       : cursor + candidates.length;
@@ -469,7 +477,7 @@ const academicTransfer: DiscoverySource = {
   label: "AcademicTransfer",
   license: "Public Dutch research and knowledge-sector vacancies",
   kind: "job-feed",
-  async discover(ctx, cursor, limit) {
+  async discover(ctx, cursor, limit, window) {
     const pageSize = 10,
       candidates: DiscoveryCandidate[] = [];
     let page = Math.floor(cursor / pageSize) + 1,
@@ -483,7 +491,7 @@ const academicTransfer: DiscoverySource = {
       const links = parseAcademicTransferLinks(listing).slice(offset);
       offset = 0;
       if (!links.length) {
-        if (page === 1)
+        if (page === 1 || (window && total !== undefined && total > cursor))
           throw new Error(
             "AcademicTransfer listing contained no active vacancy links",
           );
@@ -504,6 +512,8 @@ const academicTransfer: DiscoverySource = {
       }
       page++;
     }
+    if (window) return {candidates,nextCursor:cursor+candidates.length,total,
+      exhaustedReason: page > 100 ? "provider-cap" : candidates.length < limit ? "end-of-results" : undefined};
     return {
       candidates,
       nextCursor: total
@@ -708,7 +718,13 @@ const benchmarkEmployers: DiscoverySource = {
   license:
     "Version-controlled local benchmark; official-site probing and optional Brave Search API",
   kind: "board-directory",
-  async discover(ctx, cursor, limit) {
+  async discover(ctx, cursor, limit, window) {
+    if (window) {
+      const candidates = BENCHMARK_EMPLOYERS.slice(cursor,cursor+limit).map(employer => ({
+        sourceId:"benchmark-employers",company:employer.name,domain:employer.domain,benchmarkId:employer.id,
+      }));
+      return {candidates,nextCursor:cursor+candidates.length,total:BENCHMARK_EMPLOYERS.length};
+    }
     const start = cursor % BENCHMARK_EMPLOYERS.length,
       selected = [...BENCHMARK_EMPLOYERS, ...BENCHMARK_EMPLOYERS].slice(
         start,
@@ -739,12 +755,18 @@ function feashliaaSource(
     label: `Feashliaa ${id} directory`,
     license: "CC BY-NC 4.0 — Riley Dorrington / job-board-aggregator",
     kind: "board-directory",
-    async discover(ctx, cursor, limit) {
+    async discover(ctx, cursor, limit, window) {
       const payload = await ctx.fetchJson(`${FEASHLIAA_BASE}/${file}`);
+      if (window && !Array.isArray(payload)) throw new Error("Employer directory returned an unexpected listing");
       const slugs = Array.isArray(payload)
         ? payload.map(String).filter((value) => /^[A-Za-z0-9._-]+$/.test(value))
         : [];
       const start = slugs.length ? cursor % slugs.length : 0;
+      if (window) {
+        const selected = slugs.slice(cursor,cursor+limit);
+        return {candidates:selected.map(slug=>({sourceId:`feashliaa-${id}`,company:slug,boardUrl:build(slug),provider:id})),
+          nextCursor:cursor+selected.length,total:slugs.length};
+      }
       const selected = [...slugs, ...slugs].slice(start, start + limit);
       return {
         candidates: selected.map((slug) => ({
@@ -781,8 +803,8 @@ export const discoverySources: DiscoverySource[] = [
     (slug) => `https://jobs.ashbyhq.com/${slug}`,
   ),
 ];
-export function getDiscoverySources(id?: string): DiscoverySource[] {
-  const available=[...discoverySources,...configuredJobSpySources(),...(linkedInGuestEnabled()?[configuredLinkedInGuestSource()]:[])];
+export function getDiscoverySources(id?: string, profile?:ProfileConfig): DiscoverySource[] {
+  const available=[...discoverySources,...configuredJobSpySources(profile),...(linkedInGuestEnabled()?[configuredLinkedInGuestSource(profile)]:[])];
   if (!id) return available;
   const match = available.find((source) => source.id === id);
   if (!match)

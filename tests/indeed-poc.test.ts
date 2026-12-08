@@ -78,9 +78,9 @@ test('offline Indeed source crosses DiscoverySource to processJob and SQLite wit
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('Indeed, LinkedIn and ATS overlap deduplicates by cross-listing fingerprint and preserves provenance', async () => {
+test('Indeed, LinkedIn and ATS overlap deduplicates by application URL and preserves provenance', async () => {
   const indeed = parseJobSpyIndeedPage(graphql).jobs[0];
-  const linkedIn: RawJob = { ...indeed, externalId: 'linkedin-9988', url: 'https://www.linkedin.com/jobs/view/9988', applyUrl: undefined, raw: { source: 'linkedin-guest' } };
+  const linkedIn: RawJob = { ...indeed, externalId: 'linkedin-9988', url: 'https://www.linkedin.com/jobs/view/9988', raw: { source: 'linkedin-guest' } };
   const ats: RawJob = { ...indeed, externalId: 'REQ-42', url: 'https://careers.example.nl/jobs/REQ-42', raw: { source: 'ats' } };
   const memory = deduplicate([indeed, linkedIn, ats]);
   assert.equal(memory.jobs.length, 1);

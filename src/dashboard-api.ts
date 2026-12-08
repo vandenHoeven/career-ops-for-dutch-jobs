@@ -8,6 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { Store, type JobQuery } from "./database.js";
 import { adaptiveDiscoveryPreview } from "./discovery.js";
 import { validateDiscoveryDuration } from "./adaptive-discovery.js";
+import { exhaustiveDuration } from "./exhaustive-search.js";
 import { DiscoveryWorkerManager } from "./discovery-worker-manager.js";
 import { dataDir, loadProfile, projectRoot } from "./config.js";
 import { changeDashboardSettings, dashboardSettings } from "./dashboard-settings.js";
@@ -39,7 +40,7 @@ export function createDashboardApi(store = new Store()) {
     onUnexpectedExit:(id,message)=>store.failDiscoveryRun(id,message),
     onForcedStop:id=>store.interruptDiscoveryRun(id),
     onSettled:idleEnrichment.wake,
-  });
+  },undefined,store.path);
   let activeScoringRequests = 0;
   const beforeReclassification = () => {
     if (store.hasActiveDiscoveryRun() || activeScoringRequests)
@@ -120,8 +121,34 @@ export function createDashboardApi(store = new Store()) {
       if(method==="GET"&&url.pathname==="/api/v1/coverage/benchmark")return json(res,200,store.benchmarkCoverage());
       if(method==="GET"&&url.pathname==="/api/v1/coverage/overlap")return json(res,200,store.coverageOverlap(url.searchParams.get("window")==="lifetime"?"lifetime":"30d"));
       if (method === "POST" && url.pathname === "/api/v1/discovery") {
-        const body = await input(req), durationMinutes = validateDiscoveryDuration(body.durationMinutes);
+        const body = await input(req);
         store.recoverStaleDiscoveryRuns();
+        if (body.mode === "exhaustive") {
+          const minutes = exhaustiveDuration(body.durationMinutes);
+          const resume = body.resumeId !== undefined;
+          if (resume && (typeof body.resumeId !== "string" || !/^[a-f0-9-]+$/.test(body.resumeId))) {
+            return json(res,400,{error:"Invalid Exhaustive Search run ID"});
+          }
+          const id = resume ? body.resumeId : randomUUID();
+          if (resume) {
+            const checkpoint=store.db.prepare("SELECT exhaustive_json FROM discovery_runs WHERE id=? AND mode='exhaustive'").get(id)?.exhaustive_json;
+            if (typeof checkpoint==="string" && profileFingerprint(JSON.parse(checkpoint).profile)!==profileFingerprint(await loadProfile(store.db))) {
+              return json(res,409,{error:"The search profile changed. Restore the original profile to resume this search."});
+            }
+          }
+          const claim = store.claimExhaustiveRun(id,minutes*60_000,resume);
+          if (!claim.claimed) return json(res,409,{error:"A discovery run is already active",activeRun:claim.activeRun});
+          idleEnrichment.pause();
+          try { runner.start(id,minutes,"exhaustive",resume); }
+          catch (error) {
+            store.failDiscoveryRun(id,error instanceof Error?error.message:String(error));
+            idleEnrichment.wake();
+            throw error;
+          }
+          return json(res,202,{id,status:"starting",mode:"exhaustive",durationMinutes:minutes,
+            deadlineAt:store.db.prepare("SELECT deadline_at FROM discovery_runs WHERE id=?").get(id)?.deadline_at});
+        }
+        const durationMinutes = validateDiscoveryDuration(body.durationMinutes);
         const id = randomUUID(), claim = store.claimTimedDiscoveryRun(id, durationMinutes * 60_000);
         if (!claim.claimed) return json(res, 409, { error: "A discovery run is already active", activeRun: claim.activeRun });
         idleEnrichment.pause();

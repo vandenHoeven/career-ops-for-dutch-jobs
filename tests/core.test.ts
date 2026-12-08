@@ -20,9 +20,16 @@ test("profile filter explains role and Netherlands match", () => {
   assert.equal(matchJob(job({ location: "Berlin, Germany" }), profile), null);
 });
 test("description role evidence expands recall but a skill alone does not",()=>{const expanded={...profile,descriptionRoleTerms:{"data-science":["predictive modelling"]},technicalEvidenceTerms:{"data-science":["statistics","python"]},minimumDescriptionTechnicalEvidence:1};const match=matchJob(job({title:"Insights Specialist",summary:"Predictive modelling using statistics"}),expanded);assert.equal(match?.matchedFrom,"description");assert.equal(match?.confidence,"low");assert.equal(matchJob(job({title:"Insights Specialist",summary:"Python reporting"}),expanded),null);});
-test("deduplication follows URL, external ID and cross-listing fingerprint", () => {
-  const result = deduplicate([job(), job({ url: "https://jobs.example.com/1?utm_source=board" }), job({ url: "https://other.example.com/x", externalId: "REQ-1" }), job({ url: "https://third.example.com/y", externalId: "REQ-1", title: "Different" })]);
-  assert.equal(result.jobs.length, 2); assert.equal(result.duplicateCount, 2);
+test("deduplication preserves distinct requisitions and uses shared application links", () => {
+  const applyUrl = "https://company.example/apply/1";
+  const result = deduplicate([
+    job({ externalId: "REQ-1", applyUrl }),
+    job({ url: "https://jobs.example.com/1?utm_source=board" }),
+    job({ url: "https://jobs.example.com/2", externalId: "REQ-2" }),
+    job({ url: "https://jobs.example.com/1-copy", externalId: "REQ-1" }),
+    job({ url: "https://other.example.com/x", externalId: "other-1", applyUrl }),
+  ]);
+  assert.equal(result.jobs.length, 2); assert.equal(result.duplicateCount, 3);
 });
 test("stable IDs do not change with tracking links", () => {
   assert.equal(stableJobId("greenhouse", job()), stableJobId("greenhouse", job({ url: "https://jobs.example.com/1?utm_campaign=x" })));

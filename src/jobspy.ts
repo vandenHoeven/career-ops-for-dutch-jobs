@@ -4,7 +4,8 @@ import { loadProfile } from './config.js';
 import { deduplicate } from './core.js';
 import { plainText } from './posting-parser.js';
 import { roleSearches, searchRoleFamily } from './role-search.js';
-import type { DiscoveryBatch, DiscoveryCandidate, DiscoverySource, DiscoverySourceArm, FetchContext, ProfileConfig, RawJob, WorkArrangement } from './types.js';
+import type { DiscoveryBatch, DiscoveryCandidate, DiscoverySource, DiscoverySourceArm, DiscoveryWindow, FetchContext, ProfileConfig, RawJob, WorkArrangement } from './types.js';
+import { HttpError } from "./http.js";
 
 export const JOBSPY_VERSION = '1.4.1';
 export const JOBSPY_SITES = ['indeed', 'glassdoor', 'zip_recruiter', 'bayt', 'bdjobs', 'naukri', 'hellowork'] as const;
@@ -19,12 +20,14 @@ interface JobSpyRow {
 export interface JobSpyRunOptions {
   site: JobSpySite; query: string; location?: string; countryIndeed?: string;
   resultsWanted?: number; timeoutMs?: number; hoursOld?: number; command?: string; prefixArgs?: string[];
+  offset?: number; signal?: AbortSignal;
 }
 
 export interface JobSpySourceOptions extends Omit<JobSpyRunOptions, 'query'> {
   query?: string; queries?: string[]; preferredCities?: string[];
   includeProfileQueries?: boolean;
   maxPerSearch?: number; maxPerCity?: number; maxPerPlatform?: number;
+  profile?: ProfileConfig;
 }
 
 const text = (value: unknown) => plainText(String(value ?? ''));
@@ -84,9 +87,11 @@ export async function runJobSpy(options: JobSpyRunOptions): Promise<RawJob[]> {
     '--fields', 'all', '--description-format', 'plain', '--quiet',
   ];
   if (options.hoursOld !== undefined) args.push('--hours-old', String(positiveInteger(options.hoursOld, 168, 24 * 365)));
+  if (options.offset) args.push('--offset',String(options.offset));
+  options.signal?.throwIfAborted();
   const command = options.command ?? 'jobspy';
   const output = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { shell: false, signal:options.signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let size = 0, timedOut = false, tooLarge = false;
     const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeoutMs);
@@ -101,8 +106,10 @@ export async function runJobSpy(options: JobSpyRunOptions): Promise<RawJob[]> {
     child.once('close', code => {
       clearTimeout(timer);
       const errorText = Buffer.concat(stderr).toString('utf8').trim();
+      if (options.signal?.aborted) return reject(options.signal.reason);
       if (timedOut) return reject(new Error(`JobSpy ${options.site} collection timed out after ${timeoutMs}ms`));
       if (tooLarge) return reject(new Error('JobSpy output exceeded the 8 MiB safety limit'));
+      if (/\b429\b|too many requests|rate.limit/i.test(errorText)) return reject(new HttpError(`JobSpy ${options.site} was rate limited`,429));
       if (code !== 0) return reject(new Error(`JobSpy ${options.site} failed with exit code ${code}${errorText ? `: ${errorText.slice(0, 1000)}` : ''}`));
       resolve({ stdout: Buffer.concat(stdout).toString('utf8'), stderr: errorText });
     });
@@ -171,7 +178,7 @@ const candidate = (site: JobSpySite, job: RawJob, arm?:DiscoverySourceArm): Disc
 
 export function createJobSpySource(options: JobSpySourceOptions): DiscoverySource {
   const id = `jobspy-${options.site}`;
-  let profile: ProfileConfig | undefined;
+  let profile = options.profile;
   const arms=async():Promise<DiscoverySourceArm[]>=>{
     const activeProfile = profile ??= await loadProfile();
     const queries = jobSpySearches(activeProfile, options);
@@ -184,13 +191,20 @@ export function createJobSpySource(options: JobSpySourceOptions): DiscoverySourc
     ];
     return rows.map(row=>{const key=createHash('sha256').update(`${options.site}|${row.kind}|${row.query}|${row.location}`).digest('hex').slice(0,16);return {id:`jobspy:${options.site}:${key}`,label:`${options.site} · ${row.location} · ${row.query}`,metadata:row};});
   };
-  const runArm=async(_context:FetchContext,arm:DiscoverySourceArm,limit:number):Promise<DiscoveryBatch>=>{
+  const runArm=async(_context:FetchContext,arm:DiscoverySourceArm,limit:number,cursor=0,window?:DiscoveryWindow):Promise<DiscoveryBatch>=>{
     const query=String(arm.metadata?.query??''),location=String(arm.metadata?.location??options.location??'Netherlands'),kind=String(arm.metadata?.kind??'national-role'),armLimit=kind==='preferred-city'?positiveInteger(options.maxPerCity,10,25):positiveInteger(options.maxPerSearch,15,50),resultsWanted=Math.min(Math.max(limit,1),armLimit);
     // Daily discovery defaults to one week so repeated runs do not spend most
     // of their budget rediscovering a full month of already-known postings.
-    const jobs=deduplicate(await runJobSpy({...options,query,location,resultsWanted,hoursOld:options.hoursOld??168})).jobs;
+    const elapsedHours = window ? Math.max(0,Math.ceil((Date.now()-Date.parse(window.asOf))/3_600_000)) : 0;
+    if (elapsedHours + 168 > 24 * 365) return {candidates:[],nextCursor:cursor,arm,exhaustedReason:"provider-cap"};
+    const rows = await runJobSpy({...options,query,location,resultsWanted,
+      hoursOld:window ? 168+elapsedHours : options.hoursOld??168,offset:window ? cursor : undefined,signal:window?.signal});
+    const jobs=deduplicate(rows).jobs;
     const candidates=jobs.map(job=>candidate(options.site,{...job,raw:{...(job.raw as object),searches:[{query,location,kind}]}},arm));
-    return {candidates,nextCursor:0,total:candidates.length,arm,exhaustedReason:candidates.length?undefined:'no-results'};
+    if (!window) return {candidates,nextCursor:0,total:candidates.length,arm,exhaustedReason:candidates.length?undefined:'no-results'};
+    const nextCursor = cursor + rows.length;
+    const exhaustedReason = rows.length < resultsWanted ? "end-of-results" : nextCursor >= 200 ? "provider-cap" : undefined;
+    return {candidates,nextCursor,arm,exhaustedReason};
   };
   return {
     id, label: `JobSpy ${options.site}`, license: `MIT bridge; ${options.site} access requires separate authorization`, kind: 'job-feed', experimental: true,
@@ -215,7 +229,7 @@ export function jobSpySiteAuthorized(site: JobSpySite): boolean {
   return process.env.DIEGO_ENABLE_JOBSPY === 'true' && process.env[key] === 'true';
 }
 
-export function configuredJobSpySources(): DiscoverySource[] {
+export function configuredJobSpySources(profile?:ProfileConfig): DiscoverySource[] {
   if (process.env.DIEGO_ENABLE_JOBSPY !== 'true') return [];
   const timeoutMs = Number(process.env.DIEGO_JOBSPY_TIMEOUT_MS) || undefined;
   const maxPerPlatform = Number(process.env.DIEGO_JOBSPY_MAX_PER_PLATFORM) || undefined;
@@ -224,7 +238,7 @@ export function configuredJobSpySources(): DiscoverySource[] {
   const hoursOld = Number(process.env.DIEGO_JOBSPY_HOURS_OLD) || undefined;
   const preferredCities = process.env.DIEGO_JOBSPY_PREFERRED_CITIES?.split(';').map(value => value.trim()).filter(Boolean);
   return requestedSites().filter(jobSpySiteAuthorized).map(site => createJobSpySource({
-    site, timeoutMs, maxPerPlatform, maxPerSearch, maxPerCity, hoursOld, preferredCities,
+    site, timeoutMs, maxPerPlatform, maxPerSearch, maxPerCity, hoursOld, preferredCities, profile,
     ...configuredQueryOptions(),
     command: process.env.DIEGO_JOBSPY_COMMAND,
     location: process.env.DIEGO_JOBSPY_LOCATION,

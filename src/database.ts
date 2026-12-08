@@ -9,6 +9,8 @@ import { jobSearchJoin, jobSearchMatch, migrateJobSearch } from "./job-search.js
 import { ADAPTIVE_STRATEGY_VERSION, discoveryArmId, rankAdaptiveArms, recencyReward, validateDiscoveryDuration, type AdaptiveEvidence, type AdaptiveRank } from "./adaptive-discovery.js";
 import { ADAPTIVE_FORECAST_MODEL_VERSION, ADAPTIVE_HISTORY_DAYS, ADAPTIVE_TARGET, buildAdaptiveForecast, buildAdaptiveForecastPreview, type AdaptiveCalibration, type AdaptiveForecast, type AdaptiveForecastEvidence, type AdaptiveRunEvidence, type DailySupplyEvidence } from "./adaptive-forecast.js";
 import { followUpRecommendation, manualFollowUpIsDue } from "./follow-up.js";
+import { canonicalApplicationUrl } from "./core.js";
+import type { ExhaustiveCheckpoint } from "./exhaustive-search.js";
 import type { ApplicationRecord, ApplicationStage, DiscoveryAttempt, DiscoveryCandidate, DiscoverySourceArm, Employer, JobPosting, JobStatus, LocationAccessAssessment, LocationAccessTier, ProviderId, ReviewState, ScoreLedger, SourceConfig } from "./types.js";
 
 export interface JobQuery {
@@ -28,7 +30,7 @@ const recommendationOrder = `CASE WHEN hard_excluded=1 OR match_state='excluded'
 
 export class Store {
   readonly db: DatabaseSync;
-  constructor(path = databasePath) {
+  constructor(readonly path = databasePath) {
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
@@ -78,6 +80,7 @@ export class Store {
         fingerprint TEXT NOT NULL, raw_json TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS jobs_canonical_url ON jobs(canonical_url);
+      CREATE INDEX IF NOT EXISTS jobs_apply_url ON jobs(apply_url) WHERE apply_url IS NOT NULL;
       CREATE INDEX IF NOT EXISTS jobs_search ON jobs(company, title, location, role_family, status);
       CREATE TABLE IF NOT EXISTS source_observations (
         id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL REFERENCES jobs(id), scan_id TEXT NOT NULL REFERENCES scan_runs(id),
@@ -358,6 +361,9 @@ export class Store {
         last_error='Cross-domain redirect requires an explicitly configured public board URL'
       )`);
     this.ensureColumn('collection_checkpoints','last_signature','TEXT');
+    this.ensureColumn("discovery_runs","exhaustive_json","TEXT");
+    this.ensureColumn("discovery_runs","exhaustive_boards_json","TEXT");
+    this.ensureColumn("discovery_queue","retry_at","TEXT");
     this.db.exec(`CREATE TABLE IF NOT EXISTS discovery_source_pulls(
       id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES discovery_runs(id),arm_id TEXT NOT NULL,source_id TEXT NOT NULL,label TEXT NOT NULL,
       started_at TEXT NOT NULL,duration_ms INTEGER NOT NULL,cursor TEXT,requested INTEGER NOT NULL,returned INTEGER NOT NULL,eligible INTEGER NOT NULL,
@@ -407,22 +413,58 @@ export class Store {
     const now = new Date().toISOString();
     this.db.prepare(`UPDATE discovery_sources SET cursor=?,total_items=COALESCE(?,total_items),last_run_at=?,last_success_at=CASE WHEN ? IS NULL THEN ? ELSE last_success_at END,last_error=?,processed_total=processed_total+? WHERE id=?`).run(cursor, total ?? null, now, error ?? null, now, error ?? null, processed, id);
   }
-  claimDiscoveryRun(id: string, sourceId: string | undefined, limit: number, plan?:any, mode="balanced", workerCount=6, resume=false): {claimed:true}|{claimed:false;activeRun:any} {
+  claimDiscoveryRun(id: string, sourceId: string | undefined, limit: number, plan?:any, mode="balanced", workerCount=6, resume=false, durationMs?:number): {claimed:true}|{claimed:false;activeRun:any} {
     const now=new Date().toISOString();this.db.exec("BEGIN IMMEDIATE");
     try {
       const target=resume?this.db.prepare("SELECT id,started_at,status,mode,limit_count,processed_count,queued_count FROM discovery_runs WHERE id=?").get(id) as any:undefined;
+      if (resume && mode === "exhaustive" && (!target || target.mode !== mode || target.status === "completed")) {
+        throw Object.assign(new Error("This Exhaustive Search cannot be resumed"), {statusCode:409});
+      }
       if(target?.status==='running'){this.db.exec("ROLLBACK");return {claimed:false,activeRun:target};}
       const active=this.db.prepare("SELECT id,started_at,status,mode,limit_count,processed_count,queued_count FROM discovery_runs WHERE status='running' AND id<>? ORDER BY started_at LIMIT 1").get(id) as any;
       if(active){this.db.exec("ROLLBACK");return {claimed:false,activeRun:active};}
       if(resume)this.db.prepare("UPDATE discovery_runs SET status='running',finished_at=NULL,heartbeat_at=?,process_id=?,phase='processing',phase_message='Resuming persisted candidate queue' WHERE id=?").run(now,process.pid,id);
       else this.db.prepare("INSERT INTO discovery_runs(id,source_id,started_at,status,limit_count,heartbeat_at,process_id,plan_json,mode,worker_count,phase,phase_message,selection_policy) VALUES(?,?,?,?,?,?,?,?,?,?,'planning','Preparing discovery sources',?)").run(id,sourceId??null,now,"running",limit,now,process.pid,plan?JSON.stringify(plan):null,mode,workerCount,plan?.rules?.selectionPolicy??(plan?'strict':'explicit-source'));
+      if (durationMs !== undefined) {
+        const deadline = Date.parse(now)+durationMs;
+        this.db.prepare(`UPDATE discovery_runs SET time_budget_ms=?,deadline_at=?,drain_deadline_at=?,
+          current_concurrency=?,selection_policy=?,metrics_version=2,strategy_version=? WHERE id=?`)
+          .run(durationMs,new Date(deadline).toISOString(),new Date(deadline+(mode==="exhaustive"?0:30_000)).toISOString(),
+            workerCount,mode==="exhaustive"?"exhaustive":"adaptive-time",ADAPTIVE_STRATEGY_VERSION,id);
+      }
       this.db.exec("COMMIT");return {claimed:true};
     } catch(error){this.db.exec("ROLLBACK");throw error;}
   }
   claimTimedDiscoveryRun(id:string,durationMs:number):{claimed:true}|{claimed:false;activeRun:any}{
-    const result=this.claimDiscoveryRun(id,undefined,0,undefined,"adaptive",4,false);if(!result.claimed)return result;
-    const now=Date.now(),deadline=new Date(now+durationMs).toISOString(),drain=new Date(now+durationMs+30_000).toISOString();
-    this.db.prepare("UPDATE discovery_runs SET time_budget_ms=?,deadline_at=?,drain_deadline_at=?,current_concurrency=4,selection_policy='adaptive-time',metrics_version=2,strategy_version=? WHERE id=?").run(durationMs,deadline,drain,ADAPTIVE_STRATEGY_VERSION,id);return result;
+    return this.claimDiscoveryRun(id,undefined,0,undefined,"adaptive",4,false,durationMs);
+  }
+  claimExhaustiveRun(id:string,durationMs:number,resume=false) {
+    return this.claimDiscoveryRun(id,undefined,0,undefined,"exhaustive",6,resume,durationMs);
+  }
+  saveExhaustiveCheckpoint(id:string,state:ExhaustiveCheckpoint,boards?:DiscoveryCandidate[]) {
+    this.db.prepare("UPDATE discovery_runs SET exhaustive_json=?,exhaustive_boards_json=COALESCE(?,exhaustive_boards_json) WHERE id=?")
+      .run(JSON.stringify(state),boards ? JSON.stringify(boards) : null,id);
+  }
+  exhaustiveCoverage(id:string,json:unknown) {
+    if (typeof json !== "string") return undefined;
+    const state = JSON.parse(json) as ExhaustiveCheckpoint;
+    const units = state.units;
+    const blockedBoards = Number(this.db.prepare("SELECT COUNT(*) n FROM discovery_queue WHERE run_id=? AND status='blocked'").get(id)?.n??0);
+    const knownBoards = this.db.prepare(`SELECT COALESCE(json_array_length(exhaustive_boards_json),0) total,
+      (SELECT COUNT(*) FROM discovery_queue WHERE run_id=discovery_runs.id AND source_id='known-netherlands' AND status='completed') checked
+      FROM discovery_runs WHERE id=?`).get(id);
+    const enrichment = this.db.prepare(`SELECT
+      SUM(status IN ('pending','failed') AND attempts<4) pending,
+      SUM(status='terminal' OR (status='failed' AND attempts>=4)) unresolved
+      FROM enrichment_queue WHERE discovery_run_id=?
+      AND (julianday(json_extract(job_json,'$.postedAt')) IS NULL OR julianday(json_extract(job_json,'$.postedAt')) BETWEEN julianday(?)-7 AND julianday(?))`)
+        .get(id,state.asOf,state.asOf);
+    return {asOf:state.asOf,stop:state.stop,attempted:units.filter(unit=>unit.pulls>0).length,total:units.length,
+      exhausted:units.filter(unit=>unit.status==="exhausted").length,limited:units.filter(unit=>unit.status==="capped").length,
+      pending:units.filter(unit=>unit.status==="pending").length,blockedBoards,knownBoards,
+      directoriesLimited:units.filter(unit=>unit.status==="directory-budget").length,
+      pendingDescriptions:Number(enrichment?.pending??0),unresolvedEvidence:Number(enrichment?.unresolved??0),
+      gaps:units.filter(unit=>unit.issue||unit.status==="capped").map(unit=>({source:unit.sourceId,query:unit.arm?.label,reason:unit.issue??"Provider limit"}))};
   }
   startDiscoveryRun(id: string, sourceId: string | undefined, limit: number, plan?:any, mode="balanced", workerCount=6): void { const now=new Date().toISOString();this.db.prepare("INSERT INTO discovery_runs(id,source_id,started_at,status,limit_count,heartbeat_at,process_id,plan_json,mode,worker_count,phase,phase_message,selection_policy) VALUES(?,?,?,?,?,?,?,?,?,?,'planning','Preparing discovery sources',?)").run(id,sourceId??null,now,"running",limit,now,process.pid,plan?JSON.stringify(plan):null,mode,workerCount,plan?.rules?.selectionPolicy??(plan?'strict':'explicit-source')); }
   saveDiscoveryPlan(id:string,plan:any):void { this.db.prepare('UPDATE discovery_runs SET plan_json=?,selection_policy=? WHERE id=?').run(JSON.stringify(plan),plan?.rules?.selectionPolicy??'strict',id);const insert=this.db.prepare(`INSERT INTO discovery_run_sources(run_id,source_id,label,category,planned_count) VALUES(?,?,?,?,?) ON CONFLICT(run_id,source_id) DO UPDATE SET label=excluded.label,category=excluded.category,planned_count=excluded.planned_count`);for(const row of plan.sources)insert.run(id,row.id,row.label,row.category,row.planned); }
@@ -446,14 +488,44 @@ export class Store {
     this.db.prepare("INSERT INTO discovery_source_pulls(run_id,arm_id,source_id,label,started_at,duration_ms,cursor,requested,returned,eligible,duplicates,failures,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)").run(value.runId,value.armId,value.sourceId,value.label,value.startedAt,value.durationMs,String(value.cursor),value.requested,value.returned,value.eligible,value.duplicates??0,value.failures??0,value.metadata===undefined?null:JSON.stringify(value.metadata));
   }
   recordDiscoveryOutcome(runId:string,jobId:string,candidate:DiscoveryCandidate,postedAt:string|undefined,value:{isNew?:boolean;matchState:string}):void{
-    if(!this.db.prepare("SELECT id FROM discovery_runs WHERE id=?").get(runId))return;
-    const armId=discoveryArmId(candidate),fresh=recencyReward(postedAt),now=new Date().toISOString();
+    const run = this.db.prepare("SELECT started_at,mode FROM discovery_runs WHERE id=?").get(runId);
+    if (!run) return;
+    const armId=discoveryArmId(candidate),now=new Date().toISOString();
+    const exhaustive = run.mode === "exhaustive";
+    const fresh=recencyReward(postedAt,exhaustive ? Date.parse(String(run.started_at)) : undefined);
+    if (exhaustive) {
+      const job = this.db.prepare("SELECT valid_through FROM jobs WHERE id=?").get(jobId);
+      const validThrough = String(job?.valid_through ?? "");
+      const deadline = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(validThrough) ? `${validThrough}T23:59:59.999Z` : validThrough);
+      const open = !Number.isFinite(deadline) || deadline >= Date.parse(String(run.started_at));
+      this.db.prepare(`INSERT INTO discovery_outcomes(run_id,job_id,arm_id,source_id,occurred_at,new_strong,posted_at,date_band,reward,is_new,match_state)
+        VALUES(?,?,?,?,?,0,?,?,0,?,?)
+        ON CONFLICT(run_id,job_id) DO UPDATE SET
+          occurred_at=excluded.occurred_at,is_new=MAX(is_new,excluded.is_new),
+          posted_at=COALESCE(excluded.posted_at,posted_at),
+          date_band=CASE WHEN excluded.posted_at IS NOT NULL THEN excluded.date_band ELSE date_band END,
+          match_state=excluded.match_state`)
+        .run(runId,jobId,armId,candidate.sourceId,now,postedAt??null,fresh.band,value.isNew?1:0,value.matchState);
+      this.db.prepare(`UPDATE discovery_outcomes SET new_strong=(is_new=1 AND match_state='strong'),
+        reward=(is_new=1 AND match_state='strong' AND date_band='0-7' AND ?)
+        WHERE run_id=? AND job_id=?`).run(open?1:0,runId,jobId);
+      return;
+    }
     const existing=this.db.prepare("SELECT new_strong,is_new,arm_id,source_id,posted_at,date_band,reward FROM discovery_outcomes WHERE run_id=? AND job_id=?").get(runId,jobId) as any,isNew=Boolean(value.isNew)||Boolean(existing?.is_new),newStrong=Boolean(existing?.new_strong)||(isNew&&value.matchState==='strong'),matchState=newStrong?'strong':value.matchState,upgrade=newStrong&&!existing?.new_strong,keepStrong=Boolean(existing?.new_strong),outcomeArm=keepStrong?existing.arm_id:armId,outcomeSource=keepStrong?existing.source_id:candidate.sourceId,outcomePosted=keepStrong?existing.posted_at:postedAt??null,outcomeBand=keepStrong?existing.date_band:fresh.band,outcomeReward=newStrong?(keepStrong?Number(existing.reward):fresh.reward):0;
     if(existing)this.db.prepare("UPDATE discovery_outcomes SET arm_id=?,source_id=?,is_new=?,match_state=?,new_strong=?,posted_at=?,date_band=?,reward=?,occurred_at=? WHERE run_id=? AND job_id=?").run(outcomeArm,outcomeSource,isNew?1:0,matchState,newStrong?1:0,outcomePosted,outcomeBand,outcomeReward,now,runId,jobId);
     else this.db.prepare("INSERT INTO discovery_outcomes(run_id,job_id,arm_id,source_id,occurred_at,new_strong,posted_at,date_band,reward,is_new,match_state) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(runId,jobId,armId,candidate.sourceId,now,newStrong?1:0,postedAt??null,fresh.band,newStrong?fresh.reward:0,isNew?1:0,value.matchState);
     if(upgrade)this.db.prepare(`UPDATE discovery_runs SET new_strong_count=new_strong_count+1,weighted_reward=weighted_reward+?,useful_match_count=useful_match_count+CASE WHEN ?>0 THEN 1 ELSE 0 END,
       recent_7_count=recent_7_count+CASE WHEN ?='0-7' THEN 1 ELSE 0 END,recent_30_count=recent_30_count+CASE WHEN ?='8-30' THEN 1 ELSE 0 END,
       recent_60_count=recent_60_count+CASE WHEN ?='31-60' THEN 1 ELSE 0 END,unknown_date_count=unknown_date_count+CASE WHEN ?='unknown' THEN 1 ELSE 0 END WHERE id=?`).run(fresh.reward,fresh.reward,fresh.band,fresh.band,fresh.band,fresh.band,runId);
+  }
+  updateExhaustiveYield(id:string) {
+    this.db.prepare(`UPDATE discovery_runs SET
+      (new_strong_count,useful_match_count,weighted_reward,recent_7_count,recent_30_count,recent_60_count,unknown_date_count)=(
+        SELECT COALESCE(SUM(new_strong),0),COALESCE(SUM(reward),0),COALESCE(SUM(reward),0),
+          COALESCE(SUM(new_strong AND date_band='0-7'),0),COALESCE(SUM(new_strong AND date_band='8-30'),0),
+          COALESCE(SUM(new_strong AND date_band='31-60'),0),COALESCE(SUM(new_strong AND date_band='unknown'),0)
+        FROM discovery_outcomes WHERE run_id=?)
+      WHERE id=? AND mode='exhaustive'`).run(id,id);
   }
   adaptiveArmRanking(sourceRows:Array<{id:string;label:string}>):AdaptiveRank[]{
     const pullHistory=new Map((this.db.prepare(`WITH pull_cost AS (
@@ -468,10 +540,37 @@ export class Store {
     return rankAdaptiveArms(evidence);
   }
   adaptiveSearchArmRanking(sourceId:string,arms:DiscoverySourceArm[]):any[]{
-    const rows=this.db.prepare(`SELECT p.arm_id,COUNT(*) pulls,SUM(p.duration_ms)+COALESCE((SELECT SUM(a.duration_ms) FROM discovery_attempts a JOIN discovery_runs ra ON ra.id=a.run_id WHERE ra.metrics_version>=2 AND json_extract(a.candidate_json,'$.searchArmId')=p.arm_id AND a.started_at>=datetime('now','-30 days')),0) worker_ms,SUM(p.failures)+COALESCE((SELECT SUM(CASE WHEN a.result IN ('timeout','rate-limited','network-error','parse-error','invalid-record') THEN 1 ELSE 0 END) FROM discovery_attempts a JOIN discovery_runs ra ON ra.id=a.run_id WHERE ra.metrics_version>=2 AND json_extract(a.candidate_json,'$.searchArmId')=p.arm_id AND a.started_at>=datetime('now','-30 days')),0) failures,SUM(p.duplicates) duplicates,MAX(p.started_at) last_at,
-      COALESCE((SELECT SUM(o.reward) FROM discovery_outcomes o JOIN discovery_runs ro ON ro.id=o.run_id WHERE ro.metrics_version>=2 AND o.arm_id=p.arm_id AND o.occurred_at>=datetime('now','-56 days')),0) reward
-      FROM discovery_source_pulls p JOIN discovery_runs r ON r.id=p.run_id WHERE r.metrics_version>=2 AND p.source_id=? AND p.started_at>=datetime('now','-30 days') GROUP BY p.arm_id`).all(sourceId) as any[],byId=new Map(rows.map(row=>[String(row.arm_id),row]));
-    return rankAdaptiveArms(arms.map(arm=>{const row=byId.get(arm.id);return {armId:arm.id,sourceId,label:arm.label,pulls:Number(row?.pulls??0),workerMs:Number(row?.worker_ms??0),reward:Number(row?.reward??0),failures:Number(row?.failures??0),duplicates:Number(row?.duplicates??0),lastAt:row?.last_at};}));
+    return this.adaptiveSearchArmRankings(new Map([[sourceId,arms]])).get(sourceId) ?? [];
+  }
+  adaptiveSearchArmRankings(sources: ReadonlyMap<string, DiscoverySourceArm[]>): Map<string, AdaptiveRank[]> {
+    if (!sources.size) return new Map();
+    const rows = this.db.prepare(`WITH pulls AS (
+      SELECT p.source_id,p.arm_id,COUNT(*) pulls,SUM(p.duration_ms) pull_ms,SUM(p.failures) failures,
+        SUM(p.duplicates) duplicates,MAX(p.started_at) last_at
+      FROM discovery_source_pulls p JOIN discovery_runs r ON r.id=p.run_id
+      WHERE r.metrics_version>=2 AND p.source_id IN (SELECT value FROM json_each(?))
+        AND p.started_at>=datetime('now','-30 days') GROUP BY p.source_id,p.arm_id
+    ), attempts AS (
+      SELECT json_extract(a.candidate_json,'$.searchArmId') arm_id,SUM(a.duration_ms) processing_ms,
+        SUM(a.result IN ('timeout','rate-limited','network-error','parse-error','invalid-record')) failures
+      FROM discovery_attempts a JOIN discovery_runs r ON r.id=a.run_id
+      WHERE r.metrics_version>=2 AND a.started_at>=datetime('now','-30 days') GROUP BY 1
+    ), outcomes AS (
+      SELECT o.arm_id,SUM(o.reward) reward
+      FROM discovery_outcomes o JOIN discovery_runs r ON r.id=o.run_id
+      WHERE r.metrics_version>=2 AND o.occurred_at>=datetime('now','-56 days') GROUP BY o.arm_id
+    )
+    SELECT p.*,p.pull_ms+COALESCE(a.processing_ms,0) worker_ms,
+      p.failures+COALESCE(a.failures,0) total_failures,COALESCE(o.reward,0) reward
+    FROM pulls p LEFT JOIN attempts a ON a.arm_id=p.arm_id LEFT JOIN outcomes o ON o.arm_id=p.arm_id`)
+      .all(JSON.stringify([...sources.keys()]));
+    const byId = new Map(rows.map(row => [JSON.stringify([row.source_id,row.arm_id]),row]));
+    return new Map([...sources].map(([sourceId,arms]) => [sourceId,rankAdaptiveArms(arms.map(arm => {
+      const row = byId.get(JSON.stringify([sourceId,arm.id]));
+      return {armId:arm.id,sourceId,label:arm.label,pulls:Number(row?.pulls??0),workerMs:Number(row?.worker_ms??0),
+        reward:Number(row?.reward??0),failures:Number(row?.total_failures??0),duplicates:Number(row?.duplicates??0),
+        lastAt:row?.last_at == null ? undefined : String(row.last_at)};
+    }))]));
   }
   lastDiscoveryArmPull(armId:string):string|undefined{return (this.db.prepare("SELECT MAX(started_at) last_at FROM discovery_source_pulls WHERE arm_id=?").get(armId) as any)?.last_at;}
   adaptiveCandidateScore(candidate:DiscoveryCandidate):number{
@@ -658,17 +757,28 @@ export class Store {
   recoverOrphanedDiscoveryRuns():number {const ids=(this.db.prepare("SELECT id FROM discovery_runs WHERE status='running'").all() as any[]).map(row=>String(row.id));if(!ids.length)return 0;const now=new Date().toISOString();for(const id of ids){this.db.prepare("UPDATE discovery_runs SET status='interrupted',phase='cancelled',phase_message='Dashboard restarted; persisted queue can be resumed',finished_at=?,heartbeat_at=? WHERE id=?").run(now,now,id);this.clearDiscoveryTasks(id);}return ids.length;}
   failDiscoveryRun(id:string,message:string):void {const now=new Date().toISOString();this.db.prepare("UPDATE discovery_runs SET status='failed',phase='failed',phase_message=?,finished_at=?,heartbeat_at=? WHERE id=? AND status='running'").run(message.slice(0,500),now,now,id);this.clearDiscoveryTasks(id);}
   interruptDiscoveryRun(id: string): void { this.db.prepare("UPDATE discovery_runs SET status='interrupted',phase='cancelled',phase_message='Interrupted; queue can be resumed',finished_at=?,heartbeat_at=? WHERE id=? AND status='running'").run(new Date().toISOString(), new Date().toISOString(), id);this.clearDiscoveryTasks(id); }
-  incompleteDiscoveryRun(sourceId?: string): { id: string; checkpoint: any; row: any } | null { const row = this.db.prepare("SELECT * FROM discovery_runs WHERE (status IN ('running','interrupted') OR (status IN ('partial','failed') AND EXISTS(SELECT 1 FROM discovery_queue q WHERE q.run_id=discovery_runs.id AND q.status='pending'))) AND COALESCE(source_id,'')=COALESCE(?,'') ORDER BY started_at DESC LIMIT 1").get(sourceId ?? null) as any; return row ? { id: row.id, checkpoint: JSON.parse(row.checkpoint_json), row } : null; }
-  enqueueDiscoveryCandidates(runId: string, rows: Array<{ id: string; candidate: DiscoveryCandidate }>): {queued:number;duplicates:number} {
-    const statement = this.db.prepare("INSERT OR IGNORE INTO discovery_queue(run_id,ordinal,candidate_id,source_id,candidate_json,status,updated_at) VALUES(?,?,?,?,?,'pending',?)");
-    const now = new Date().toISOString();let queued=0,duplicates=0;this.db.exec("BEGIN IMMEDIATE");
-    try { const existing=new Set((this.db.prepare("SELECT candidate_id FROM discovery_queue WHERE run_id=?").all(runId) as any[]).map(row=>String(row.candidate_id)));let ordinal=Number((this.db.prepare("SELECT COALESCE(MAX(ordinal),-1) ordinal FROM discovery_queue WHERE run_id=?").get(runId) as any)?.ordinal??-1)+1;for(const row of rows){if(existing.has(row.id)){duplicates++;continue;}const result=statement.run(runId,ordinal,row.id,row.candidate.sourceId,JSON.stringify(row.candidate),now);if(Number(result.changes)){queued++;ordinal++;existing.add(row.id);}else duplicates++;}this.db.exec("COMMIT"); }
-    catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  incompleteDiscoveryRun(sourceId?: string): { id: string; checkpoint: any; row: any } | null { const row = this.db.prepare("SELECT * FROM discovery_runs WHERE COALESCE(mode,'balanced')<>'exhaustive' AND (status IN ('running','interrupted') OR (status IN ('partial','failed') AND EXISTS(SELECT 1 FROM discovery_queue q WHERE q.run_id=discovery_runs.id AND q.status='pending'))) AND COALESCE(source_id,'')=COALESCE(?,'') ORDER BY started_at DESC LIMIT 1").get(sourceId ?? null) as any; return row ? { id: row.id, checkpoint: JSON.parse(row.checkpoint_json), row } : null; }
+  enqueueDiscoveryCandidates(runId: string, rows: Array<{ id: string; candidate: DiscoveryCandidate }>) {
+    const {queued,duplicates} = this.appendDiscoveryCandidates(runId,rows);
     return {queued,duplicates};
   }
-  discoveryQueue(runId: string, statuses = ["pending"]): Array<{ ordinal: number; candidateId: string; candidate: DiscoveryCandidate }> {
+  appendDiscoveryCandidates(runId: string, rows: Array<{ id: string; candidate: DiscoveryCandidate }>, checkpoint?: (counts:{queued:number;duplicates:number}) => void) {
+    const statement = this.db.prepare("INSERT OR IGNORE INTO discovery_queue(run_id,ordinal,candidate_id,source_id,candidate_json,status,updated_at) VALUES(?,?,?,?,?,'pending',?)");
+    const now = new Date().toISOString();
+    const added: ReturnType<Store["discoveryQueue"]> = [];
+    this.transaction(() => {
+      let ordinal = Number(this.db.prepare("SELECT COALESCE(MAX(ordinal),-1) ordinal FROM discovery_queue WHERE run_id=?").get(runId)?.ordinal ?? -1) + 1;
+      for (const row of rows) {
+        const result = statement.run(runId,ordinal,row.id,row.candidate.sourceId,JSON.stringify(row.candidate),now);
+        if (result.changes) added.push({ordinal:ordinal++,candidateId:row.id,candidate:row.candidate});
+      }
+      checkpoint?.({queued:added.length,duplicates:rows.length-added.length});
+    });
+    return {queued:added.length,duplicates:rows.length-added.length,added};
+  }
+  discoveryQueue(runId: string, statuses = ["pending"], readyOnly=false): Array<{ ordinal: number; candidateId: string; candidate: DiscoveryCandidate }> {
     const placeholders = statuses.map(() => "?").join(",");
-    return (this.db.prepare(`SELECT ordinal,candidate_id,candidate_json FROM discovery_queue WHERE run_id=? AND status IN (${placeholders}) ORDER BY ordinal`).all(runId, ...statuses) as any[]).map(row => ({ ordinal: row.ordinal, candidateId: row.candidate_id, candidate: JSON.parse(row.candidate_json) }));
+    return (this.db.prepare(`SELECT ordinal,candidate_id,candidate_json FROM discovery_queue WHERE run_id=? AND status IN (${placeholders}) ${readyOnly?"AND retry_at IS NULL":""} ORDER BY ordinal`).all(runId, ...statuses) as any[]).map(row => ({ ordinal: row.ordinal, candidateId: row.candidate_id, candidate: JSON.parse(row.candidate_json) }));
   }
   markDiscoveryQueue(runId: string, candidateId: string, status: string, result?: string): void { this.db.prepare("UPDATE discovery_queue SET status=?,result=?,updated_at=? WHERE run_id=? AND candidate_id=?").run(status, result ?? null, new Date().toISOString(), runId, candidateId); }
   pendingDiscoveryCount(runId: string): number { return Number((this.db.prepare("SELECT COUNT(*) count FROM discovery_queue WHERE run_id=? AND status='pending'").get(runId) as any).count); }
@@ -796,7 +906,12 @@ export class Store {
   }
   private explainRun(row: any): any { const reasons: string[] = []; if (row.error_count) reasons.push(`${row.error_count} operational error${row.error_count === 1 ? "" : "s"}`); if (row.missing_board_count) reasons.push(`${row.missing_board_count} missing board${row.missing_board_count === 1 ? "" : "s"}`); if (row.partial_collection_count) reasons.push(`${row.partial_collection_count} partial board collection${row.partial_collection_count === 1 ? "" : "s"}`); const pending = Number((this.db.prepare("SELECT COUNT(*) count FROM discovery_queue WHERE run_id=? AND status='pending'").get(row.id) as any)?.count ?? 0),shortfall=row.shortfall_json?JSON.parse(row.shortfall_json):[]; if (pending) reasons.push(`${pending} pending candidate${pending === 1 ? "" : "s"}`); if(Number(row.unfilled_count??0)>0)reasons.push(`${row.unfilled_count} requested slot${row.unfilled_count===1?"":"s"} unfilled by selected sources`);if(row.time_budget_ms&&Number(row.metrics_version??1)<2)reasons.push("Legacy adaptive metrics: duplicate counts may include queue-position collisions"); const displayStatus = row.status === "completed" ? "Completed" : row.status === "partial" ? "Completed with issues" : row.status === "interrupted" ? "Interrupted — resumable" : row.status === "failed" ? "Failed" : "Running",policy=row.selection_policy??"legacy-auto-fallback",sourceExplanation=shortfall.map((item:any)=>`${item.label} returned ${item.returned}, skipped ${item.skippedRecent} recent, merged ${item.duplicates} duplicate${item.duplicates===1?"":"s"}, and queued ${item.queued}`).join("; "),completionSummary=row.status==="running"?null:row.time_budget_ms?`${row.time_budget_ms/60000} minutes · ${row.new_strong_count??0} new strong · ${row.useful_match_count??0} reward-eligible · ${Number(row.weighted_reward??0).toFixed(1)} weighted reward`:`Completed ${row.processed_count} of ${row.limit_count} requested${sourceExplanation?`: ${sourceExplanation}`:""}${Number(row.unfilled_count??0)>0&&policy!=="turbo-tiered"?"; no other sources were used":""}.`; return { ...row, plan:row.plan_json?JSON.parse(row.plan_json):null, plan_json:undefined, shortfall_json:undefined,shortfall,selection_policy:policy,selection_policy_label:policy==="adaptive-time"?"Adaptive time window":policy==="turbo-tiered"?"Turbo tiered selection":policy==="strict"?"Strict source selection":policy==="legacy-auto-fallback"?"Legacy automatic fallback":"Explicit single source",completion_summary:completionSummary,pending_count: pending, display_status: displayStatus, status_reasons: reasons }; }
   private runSourcesWithPlan(runId:string,plan:any):any[]{const metadata=new Map<string,any>((plan?.sources??[]).map((item:any)=>[item.id,item]));return (this.discoveryRunSources(runId) as any[]).map(row=>({...row,...(metadata.get(row.source_id)??{}),source_id:row.source_id}));}
-  discoveryRuns(): unknown[] { return (this.db.prepare("SELECT * FROM discovery_runs ORDER BY started_at DESC LIMIT 100").all() as any[]).map(row => {const explained:any=this.explainRun(row);return {...explained,mode:row.mode??"balanced",phase:row.phase??(row.status==="running"?"processing":"completed"),eta:this.discoveryEta(row,explained.pending_count),sources:row.plan_json?this.runSourcesWithPlan(row.id,explained.plan):[]};}); }
+  discoveryRuns(): unknown[] { return (this.db.prepare("SELECT * FROM discovery_runs ORDER BY started_at DESC LIMIT 100").all() as any[]).map(row => {const explained:any=this.explainRun(row);return {...explained,...this.publicExhaustiveStatus(row),mode:row.mode??"balanced",phase:row.phase??(row.status==="running"?"processing":"completed"),eta:this.discoveryEta(row,explained.pending_count),sources:row.plan_json?this.runSourcesWithPlan(row.id,explained.plan):[]};}); }
+  private publicExhaustiveStatus(row: {id:string;exhaustive_json?:string;mode:string;status:string}) {
+    const coverage = this.exhaustiveCoverage(row.id,row.exhaustive_json);
+    return {exhaustive_json:undefined,exhaustive_boards_json:undefined,exhaustive:coverage,
+      ...(row.mode==="exhaustive" && row.status==="partial" ? {display_status:"Incomplete • resumable"} : {})};
+  }
   coverage(): unknown {
     const scalar = (sql: string) => Number((this.db.prepare(sql).get() as any).value);
     return { employers: scalar("SELECT COUNT(*) value FROM employers"), hiringEmployers: scalar("SELECT COUNT(*) value FROM employers WHERE active_nl_vacancies>0"), matchingVacancies: scalar("SELECT COUNT(*) value FROM vacancy_observations WHERE matched_profile=1"), nonmatchingVacancies: scalar("SELECT COUNT(*) value FROM vacancy_observations WHERE matched_profile=0"), byHeadquarters: this.db.prepare("SELECT headquarters,COUNT(*) count FROM employers GROUP BY headquarters").all(), bySizeConfidence: this.db.prepare("SELECT size_confidence confidence,COUNT(*) count FROM employers GROUP BY size_confidence").all(), byBoardStatus: this.db.prepare("SELECT status,COUNT(*) count FROM employer_boards GROUP BY status").all(), byProvider: this.db.prepare("SELECT COALESCE(provider,'unsupported') provider,COUNT(*) count FROM employer_boards GROUP BY provider").all(), attemptsByResult: this.db.prepare("SELECT result,COUNT(*) count FROM discovery_attempts GROUP BY result ORDER BY count DESC").all(), currentCandidateHealth: this.db.prepare("SELECT latest_result result,COUNT(*) count FROM discovery_candidate_health GROUP BY latest_result ORDER BY count DESC").all(), failuresByReason: this.db.prepare("SELECT latest_result result,COUNT(*) count FROM discovery_candidate_health WHERE retryable=1 OR latest_result IN ('parse-error','invalid-record') GROUP BY latest_result ORDER BY count DESC").all(), sourceQualityFindings: this.db.prepare("SELECT latest_result result,COUNT(*) count FROM discovery_candidate_health WHERE latest_result='board-not-found' GROUP BY latest_result").all(), failuresBySource: this.db.prepare("SELECT source_id sourceId,latest_result result,COUNT(*) count FROM discovery_candidate_health WHERE retryable=1 OR latest_result IN ('parse-error','invalid-record') GROUP BY source_id,latest_result ORDER BY count DESC").all(), sources: this.db.prepare("SELECT id,cursor,total_items totalItems,processed_total processedTotal,last_success_at lastSuccessAt,last_error lastError,CASE WHEN total_items>0 THEN ROUND(cursor*100.0/total_items,1) ELSE 0 END cyclePercent FROM discovery_sources ORDER BY id").all() };
@@ -911,13 +1026,12 @@ export class Store {
     // careers-site URL to its underlying ATS URL). The canonical URL has a
     // UNIQUE index, so its current owner must win. An unordered OR ... LIMIT 1
     // can pick the ID owner instead and then fail while assigning the URL.
-    const existing = (this.db.prepare("SELECT id,first_seen_at FROM jobs WHERE canonical_url=? LIMIT 1").get(job.canonicalUrl)
-      ?? this.db.prepare("SELECT id,first_seen_at FROM jobs WHERE fingerprint=? LIMIT 1").get(fingerprint)
-      ?? this.db.prepare("SELECT id,first_seen_at FROM jobs WHERE id=? LIMIT 1").get(job.id)) as any;
-    const id = existing?.id ?? job.id;
+    const applicationUrl = canonicalApplicationUrl(job.applyUrl);
+    const id = this.jobIdFor(job.id, job.canonicalUrl, applicationUrl, job.provider, job.externalId);
+    const existing = this.db.prepare("SELECT first_seen_at FROM jobs WHERE id=?").get(id) as { first_seen_at: string } | undefined;
     this.db.prepare(`INSERT INTO jobs(id,provider,source_id,external_id,company,title,location,description,summary,canonical_url,apply_url,posted_at,provider_first_observed_at,work_arrangement,role_family,match_evidence_json,first_seen_at,last_seen_at,status,missed_scans,fingerprint,raw_json)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,source_id=excluded.source_id,external_id=COALESCE(excluded.external_id,jobs.external_id),company=excluded.company,title=excluded.title,location=excluded.location,description=COALESCE(excluded.description,jobs.description),summary=COALESCE(excluded.summary,jobs.summary),canonical_url=excluded.canonical_url,apply_url=COALESCE(excluded.apply_url,jobs.apply_url),posted_at=COALESCE(excluded.posted_at,jobs.posted_at),provider_first_observed_at=COALESCE(excluded.provider_first_observed_at,jobs.provider_first_observed_at),work_arrangement=excluded.work_arrangement,role_family=excluded.role_family,match_evidence_json=excluded.match_evidence_json,last_seen_at=excluded.last_seen_at,status='active',missed_scans=0,raw_json=excluded.raw_json`)
-      .run(id, job.provider, job.sourceId, job.externalId ?? null, job.company, job.title, job.location, job.description ?? null, job.summary ?? null, job.canonicalUrl, job.applyUrl ?? null, job.postedAt ?? null, job.firstObservedAt ?? null, job.workArrangement, job.roleFamily, JSON.stringify(job.matchEvidence ?? null), existing?.first_seen_at ?? job.firstSeenAt, job.lastSeenAt, "active", fingerprint, JSON.stringify(job.raw));
+      .run(id, job.provider, job.sourceId, job.externalId ?? null, job.company, job.title, job.location, job.description ?? null, job.summary ?? null, job.canonicalUrl, applicationUrl ?? null, job.postedAt ?? null, job.firstObservedAt ?? null, job.workArrangement, job.roleFamily, JSON.stringify(job.matchEvidence ?? null), existing?.first_seen_at ?? job.firstSeenAt, job.lastSeenAt, "active", fingerprint, JSON.stringify(job.raw));
     this.db.prepare("INSERT OR IGNORE INTO source_observations(job_id,scan_id,source_id,provider,observed_url,observed_at) VALUES(?,?,?,?,?,?)")
       .run(id, scanId, job.sourceId, job.provider, job.url, job.lastSeenAt);
     this.db.prepare("UPDATE source_observations SET discovery_run_id=COALESCE(discovery_run_id,?),candidate_id=COALESCE(candidate_id,?),board_url=COALESCE(board_url,?),external_id=COALESCE(external_id,?) WHERE job_id=? AND scan_id=? AND source_id=? AND observed_url=?")
@@ -948,7 +1062,13 @@ export class Store {
   }
   recordEnrichment(id: string, status: string, sourceUrl: string, error?: string, durationMs?:number): void { this.db.prepare("INSERT INTO job_enrichment_events(job_id,occurred_at,status,source_url,error_message,duration_ms) VALUES(?,?,?,?,?,?)").run(id, new Date().toISOString(), status, sourceUrl, error?.slice(0,500) ?? null,durationMs??null); }
   queueEnrichment(id: string, job: unknown, candidate: DiscoveryCandidate, employerId: string | undefined, runId: string): void { const now=new Date().toISOString(); this.db.prepare(`INSERT INTO enrichment_queue(id,job_json,candidate_json,employer_id,discovery_run_id,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?) ON CONFLICT(id) DO UPDATE SET job_json=excluded.job_json,candidate_json=excluded.candidate_json,employer_id=COALESCE(excluded.employer_id,enrichment_queue.employer_id),updated_at=excluded.updated_at WHERE enrichment_queue.status!='complete'`).run(id,JSON.stringify(job),JSON.stringify(candidate),employerId??null,runId,now,now); }
-  pendingEnrichments(limit=100): any[] { return this.db.prepare("SELECT * FROM enrichment_queue WHERE status IN ('pending','failed') AND attempts<4 AND (next_retry_at IS NULL OR next_retry_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')) ORDER BY created_at LIMIT ?").all(Math.min(Math.max(limit,1),500)) as any[]; }
+  pendingEnrichments(limit=100, window?:{runId:string;asOf:string}): any[] {
+    const filter = window ? `AND discovery_run_id=? AND (julianday(json_extract(job_json,'$.postedAt')) IS NULL
+      OR julianday(json_extract(job_json,'$.postedAt')) BETWEEN julianday(?)-7 AND julianday(?))` : "";
+    return this.db.prepare(`SELECT * FROM enrichment_queue WHERE status IN ('pending','failed') AND attempts<4
+      AND (next_retry_at IS NULL OR next_retry_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')) ${filter} ORDER BY created_at LIMIT ?`)
+      .all(...(window?[window.runId,window.asOf,window.asOf]:[]),Math.min(Math.max(limit,1),500)) as any[];
+  }
   finishQueuedEnrichment(id:string,status:"complete"|"failed"|"skipped"|"terminal",error?:string,retryAfterMs?:number):void {
     const row=this.db.prepare('SELECT attempts FROM enrichment_queue WHERE id=?').get(id) as any;
     const attempts=Number(row?.attempts??0)+1, delay=retryAfterMs??[900000,3600000,21600000,86400000][Math.min(attempts-1,3)];
@@ -960,10 +1080,16 @@ export class Store {
   updateRecallCheckpoint(id:string,counts:{descriptionCandidates:number;enrichedJobs:number;deferredEnrichments:number;descriptionMatches:number;enrichmentFailures:number;newJobs:number;refreshedJobs:number;fetched:number}):void {
     this.db.prepare('UPDATE discovery_runs SET description_candidate_count=?,enriched_job_count=?,deferred_enrichment_count=?,description_match_count=?,enrichment_failure_count=?,new_jobs=?,refreshed_jobs=?,fetched_jobs=? WHERE id=?').run(counts.descriptionCandidates,counts.enrichedJobs,counts.deferredEnrichments,counts.descriptionMatches,counts.enrichmentFailures,counts.newJobs,counts.refreshedJobs,counts.fetched,id);
   }
-  jobIdFor(id: string, canonicalUrl: string, print: string): string {
+  jobIdFor(id: string, canonicalUrl: string, applyUrl?: string, provider?: string, externalId?: string): string {
     const row = this.db.prepare("SELECT id FROM jobs WHERE canonical_url=? LIMIT 1").get(canonicalUrl)
-      ?? this.db.prepare("SELECT id FROM jobs WHERE fingerprint=? LIMIT 1").get(print)
-      ?? this.db.prepare("SELECT id FROM jobs WHERE id=? LIMIT 1").get(id);
+      ?? this.db.prepare("SELECT id FROM jobs WHERE id=?").get(id);
+    if (!row && applyUrl) {
+      const matches = this.db.prepare("SELECT id,provider,external_id,canonical_url FROM jobs WHERE apply_url=? OR canonical_url=?")
+        .all(applyUrl, applyUrl).filter(candidate => !externalId || !candidate.external_id
+          || candidate.external_id === externalId || candidate.provider !== provider
+          || (provider === "browser" && new URL(String(candidate.canonical_url)).hostname !== new URL(canonicalUrl).hostname));
+      if (matches.length === 1) return String(matches[0].id);
+    }
     return String((row as any)?.id ?? id);
   }
   updateAiScore(id: string, score: number, overall: number): void { const row = this.db.prepare("SELECT score_breakdown_json,scoring_version,profile_fingerprint,rule_score FROM jobs WHERE id=?").get(id) as any; const ledger = row?.score_breakdown_json ? JSON.parse(row.score_breakdown_json) : {}; ledger.aiScore = score; ledger.overallScore = overall; ledger.formula = `70% rules (${row?.rule_score ?? 0}) + 30% AI (${score}) = ${overall}`; this.db.prepare("UPDATE jobs SET ai_score=?,overall_score=?,score_breakdown_json=? WHERE id=?").run(score, overall, JSON.stringify(ledger), id); if (row) this.db.prepare("INSERT INTO job_score_events(job_id,calculated_at,scoring_version,profile_fingerprint,rule_score,ai_score,overall_score,ledger_json) VALUES(?,?,?,?,?,?,?,?)").run(id, new Date().toISOString(), row.scoring_version ?? "2", row.profile_fingerprint ?? "unknown", row.rule_score ?? 0, score, overall, JSON.stringify(ledger)); }
@@ -1109,10 +1235,10 @@ export class Store {
       (SELECT COUNT(*) FROM discovery_outcomes o WHERE o.run_id=p.run_id AND o.source_id=p.source_id AND o.new_strong=1 AND o.reward>0) useful_match_count,
       (SELECT COALESCE(SUM(o.reward),0) FROM discovery_outcomes o WHERE o.run_id=p.run_id AND o.source_id=p.source_id) weighted_reward
       FROM discovery_source_pulls p WHERE p.run_id=? GROUP BY p.run_id,p.source_id ORDER BY pulls DESC`).all(id):this.runSourcesWithPlan(id,explained.plan),pulls=(this.db.prepare("SELECT arm_id,source_id,label,started_at,duration_ms,returned,eligible,duplicates,failures,metadata_json FROM discovery_source_pulls WHERE run_id=? ORDER BY id DESC LIMIT 20").all(id) as any[]).map(pull=>({...pull,queued_unique:Math.max(0,Number(pull.eligible)-Number(pull.duplicates)),metadata:pull.metadata_json?JSON.parse(pull.metadata_json):null,metadata_json:undefined}));
-    return {...explained,mode:row.mode??"balanced",phase:adaptive&&row.status==="running"&&row.deadline_at&&now>=Date.parse(row.deadline_at)?"draining":row.phase??(row.status==="running"?"processing":"completed"),eta:adaptive?{seconds:row.status==="running"?Math.max(0,Math.ceil((Date.parse(row.deadline_at)-now)/1000)):0,lowerSeconds:null,upperSeconds:null,confidence:"fixed",basis:"Selected processing time"}:this.discoveryEta(row,explained.pending_count),forecast:this.discoveryForecastSnapshot(id),sources,active_tasks:this.db.prepare("SELECT *,CAST((julianday('now')-julianday(stage_started_at))*86400000 AS INTEGER) stage_elapsed_ms FROM discovery_run_tasks WHERE run_id=? ORDER BY worker_id").all(id),attempts:this.db.prepare("SELECT source_id,company,provider,board_url,result,http_status,retryable,duration_ms,jobs_fetched,netherlands_jobs,profile_matches,error_message,started_at FROM discovery_attempts WHERE run_id=? ORDER BY id DESC LIMIT 20").all(id),adaptive:adaptive?{durationMinutes:Number(row.time_budget_ms)/60000,deadlineAt:row.deadline_at,drainDeadlineAt:row.drain_deadline_at,remainingSeconds:row.status==="running"?Math.max(0,Math.ceil((Date.parse(row.deadline_at)-now)/1000)):0,currentConcurrency:Number(row.current_concurrency??0),metricsVersion:Number(row.metrics_version??1),pulls}:undefined};
+    return {...explained,...this.publicExhaustiveStatus(row),mode:row.mode??"balanced",phase:adaptive&&row.status==="running"&&row.deadline_at&&now>=Date.parse(row.deadline_at)?"draining":row.phase??(row.status==="running"?"processing":"completed"),eta:adaptive?{seconds:row.status==="running"?Math.max(0,Math.ceil((Date.parse(row.deadline_at)-now)/1000)):0,lowerSeconds:null,upperSeconds:null,confidence:"fixed",basis:"Selected processing time"}:this.discoveryEta(row,explained.pending_count),forecast:this.discoveryForecastSnapshot(id),sources,active_tasks:this.db.prepare("SELECT *,CAST((julianday('now')-julianday(stage_started_at))*86400000 AS INTEGER) stage_elapsed_ms FROM discovery_run_tasks WHERE run_id=? ORDER BY worker_id").all(id),attempts:this.db.prepare("SELECT source_id,company,provider,board_url,result,http_status,retryable,duration_ms,jobs_fetched,netherlands_jobs,profile_matches,error_message,started_at FROM discovery_attempts WHERE run_id=? ORDER BY id DESC LIMIT 20").all(id),adaptive:adaptive?{durationMinutes:Number(row.time_budget_ms)/60000,deadlineAt:row.deadline_at,drainDeadlineAt:row.drain_deadline_at,remainingSeconds:row.status==="running"?Math.max(0,Math.ceil((Date.parse(row.deadline_at)-now)/1000)):0,currentConcurrency:Number(row.current_concurrency??0),metricsVersion:Number(row.metrics_version??1),pulls}:undefined};
   }
   hasActiveDiscoveryRun():boolean {return Boolean(this.db.prepare("SELECT 1 active FROM discovery_runs WHERE status='running' LIMIT 1").get());}
-  activeDiscoverySummary():unknown {const row=this.db.prepare("SELECT id,status,phase,phase_message,started_at,deadline_at,processed_count,new_strong_count,current_concurrency FROM discovery_runs WHERE status='running' ORDER BY started_at DESC LIMIT 1").get() as any;if(!row)return null;return {...row,adaptive:{deadlineAt:row.deadline_at,remainingSeconds:row.deadline_at?Math.max(0,Math.ceil((Date.parse(row.deadline_at)-Date.now())/1000)):null,currentConcurrency:Number(row.current_concurrency??0)}};}
+  activeDiscoverySummary():unknown {const row=this.db.prepare("SELECT id,mode,status,phase,phase_message,started_at,deadline_at,processed_count,new_strong_count,current_concurrency FROM discovery_runs WHERE status='running' ORDER BY started_at DESC LIMIT 1").get() as any;if(!row)return null;return {...row,adaptive:{deadlineAt:row.deadline_at,remainingSeconds:row.deadline_at?Math.max(0,Math.ceil((Date.parse(row.deadline_at)-Date.now())/1000)):null,currentConcurrency:Number(row.current_concurrency??0)}};}
   activeDiscoveryRun():unknown {const row=this.activeDiscoverySummary() as any;return row?this.discoveryRun(row.id):null;}
   overview(easyQueue = true): unknown {
     const list=(where:string)=>this.db.prepare(`SELECT jobs.*,(SELECT stage FROM applications a WHERE a.job_id=jobs.id) application_stage FROM jobs WHERE ${where} ORDER BY ${recommendationOrder} LIMIT 8`).all();

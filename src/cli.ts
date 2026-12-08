@@ -21,7 +21,24 @@ async function main(): Promise<void> {
     if (provider && !isProviderId(provider)) throw new Error(`Unknown provider '${provider}'. Use: ${providerIds.join(", ")}`);
     console.log(JSON.stringify(await scan({ provider, resume: args.includes("--resume") }), null, 2)); return;
   }
-  if (command === "discover") { const mode=validateDiscoveryMode(flag("--mode"));console.log(JSON.stringify(await discover({ limit: Number(flag("--limit") ?? 100), concurrency:mode==="turbo"?8:validateDiscoveryWorkers(flag("--workers")), mode, source: flag("--source"), resume: args.includes("--resume"), retryFailures: args.includes("--retry-failures"), handleSignals: true, onProgress: message => console.error(message) }), null, 2)); return; }
+  if (command === "discover") {
+    const mode = flag("--mode")==="exhaustive" ? "exhaustive" : validateDiscoveryMode(flag("--mode"));
+    const runId = mode==="exhaustive" ? flag("--resume") : undefined;
+    if (mode==="exhaustive" && args.includes("--resume") && (!runId || !/^[a-f0-9-]+$/.test(runId))) {
+      throw new Error("Pass the Exhaustive Search run ID after --resume");
+    }
+    console.log(JSON.stringify(await discover({
+      limit:Number(flag("--limit")??100),concurrency:mode==="turbo"?8:validateDiscoveryWorkers(flag("--workers")),
+      mode,source:flag("--source"),resume:args.includes("--resume"),runId,
+      exhaustiveMinutes:flag("--minutes") ? Number(flag("--minutes")) : undefined,
+      exhaustiveLimits:{
+        duplicatePages:flag("--duplicate-pages") ? Number(flag("--duplicate-pages")) : undefined,
+        directoryBatches:flag("--directory-batches") ? Number(flag("--directory-batches")) : undefined,
+      },
+      retryFailures:args.includes("--retry-failures"),handleSignals:true,onProgress:message=>console.error(message),
+    }),null,2));
+    return;
+  }
   if (command === "serve") { const port = validateDashboardPort(flag("--port") ?? process.env.PORT), host = validateDashboardHost(flag("--host") ?? process.env.DIEGO_HOST); startDashboardApi(port, host); return; }
   const store = new Store();
   try {
@@ -43,7 +60,7 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ ok: true, node: process.version, databasePath, enabledSources: sources.length, providers: [...new Set(sources.map(source => resolveProvider(source).id))], roleFamilies: Object.keys(profile.roleFamilies) }, null, 2)); return;
     }
   } finally { store.close(); }
-  console.log(`Career Ops by Diego van den Hoeven\n\nCommands:\n  recall-check [--file PATH] [--live]\n  discover [--limit N] [--workers 1-8] [--mode balanced|fresh|refresh-known|turbo] [--source ID] [--resume] [--retry-failures]\n  discovery-failures [--retryable] [--source ID] [--limit N] [--include-missing] [--history]\n  scan [--provider ID] [--resume]\n  serve [--host 127.0.0.1] [--port 4310]\n  jobs [--search TEXT] [--company NAME] [--provider ID] [--role FAMILY] [--status STATUS]\n  employers [--name TEXT] [--headquarters VALUE] [--provider ID] [--board-status STATUS]\n  coverage\n  sources\n  stats\n  doctor`);
+  console.log(`Career Ops by Diego van den Hoeven\n\nCommands:\n  recall-check [--file PATH] [--live]\n  discover [--limit N] [--workers 1-8] [--mode balanced|fresh|refresh-known|turbo] [--source ID] [--resume] [--retry-failures]\n  discover --mode exhaustive [--minutes N] [--resume RUN_ID] [--duplicate-pages N] [--directory-batches N]\n  discovery-failures [--retryable] [--source ID] [--limit N] [--include-missing] [--history]\n  scan [--provider ID] [--resume]\n  serve [--host 127.0.0.1] [--port 4310]\n  jobs [--search TEXT] [--company NAME] [--provider ID] [--role FAMILY] [--status STATUS]\n  employers [--name TEXT] [--headquarters VALUE] [--provider ID] [--board-status STATUS]\n  coverage\n  sources\n  stats\n  doctor`);
 }
 
 main().catch(error => { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; });

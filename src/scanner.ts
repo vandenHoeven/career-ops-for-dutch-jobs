@@ -4,7 +4,7 @@ import { enrichJob } from "./enrichment.js";
 import { assessLocation } from "./locations.js";
 import { isPlausibleRecallCandidate } from "./core.js";
 import { randomUUID } from "node:crypto";
-import { canonicalizeUrl, deduplicate, fingerprint, stableJobId } from "./core.js";
+import { canonicalApplicationUrl, canonicalizeUrl, deduplicate, stableJobId } from "./core.js";
 import { loadProfile, loadSources } from "./config.js";
 import { Store } from "./database.js";
 import { createHttpContext } from "./http.js";
@@ -49,7 +49,7 @@ export async function scan(options: ScanOptions = {}): Promise<ScanResult> {
         for(const job of unique.jobs)if(enrichmentUsed<100 && assessLocation(job,profile).state!=='foreign' && isPlausibleRecallCandidate(job,profile) && (job.description?.length??0)<160) {
           enrichmentUsed++;
           const enriched=await enrichJob(job,context);
-          const existingId=store.jobIdFor(stableJobId(provider.id,job),canonicalizeUrl(job.url),fingerprint(job));
+          const existingId=store.jobIdFor(stableJobId(provider.id,job),canonicalizeUrl(job.url),canonicalApplicationUrl(job.applyUrl),provider.id,job.externalId);
           if(store.job(existingId))processJob(enriched.job,{store,profile,sourceId:source.id,provider:provider.id,existingId,enrichmentStatus:enriched.status,enrichmentError:enriched.error});
           const queueId=stableJobId('enrichment',job);
           store.finishQueuedEnrichment(queueId,enriched.status==='failed'||enriched.status==='unavailable'?'failed':'complete',enriched.error,enriched.retryAfterMs);

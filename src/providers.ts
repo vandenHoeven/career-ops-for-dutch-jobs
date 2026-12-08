@@ -90,7 +90,7 @@ const greenhouse: LegacyProvider = {
           location: text(job.location?.name),
           description: stripHtml(job.content),
           url: validUrl(job.absolute_url),
-          postedAt: date(job.updated_at),
+          postedAt: date(job.first_published),
           raw: job,
         }),
       )
@@ -108,10 +108,13 @@ const lever: LegacyProvider = {
       sourceUrl.hostname === "jobs.eu.lever.co"
         ? "api.eu.lever.co"
         : "api.lever.co";
-    const payload: any = await ctx.fetchJson(
-      `https://${apiHost}/v0/postings/${encodeURIComponent(slug)}?mode=json`,
-    );
-    return expectArray(payload, "Lever")
+    const url = new URL(`https://${apiHost}/v0/postings/${encodeURIComponent(slug)}?mode=json`);
+    if (source.exhaustive) {
+      url.searchParams.set("skip",source.cursor??"0");
+      url.searchParams.set("limit","100");
+    }
+    const rows = expectArray(await ctx.fetchJson(url.href), "Lever");
+    return rows
       .map(
         (job: any): RawJob => ({
           externalId: text(job.id),
@@ -125,7 +128,7 @@ const lever: LegacyProvider = {
           raw: job,
         }),
       )
-      .filter((job: RawJob) => job.title && job.url);
+      .filter((job: RawJob) => source.exhaustive || (job.title && job.url));
   },
 };
 
@@ -172,7 +175,7 @@ const workable: LegacyProvider = {
       `https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(slug)}?details=true`,
       { headers: { referer: source.careersUrl } },
     );
-    return (Array.isArray(payload?.jobs) ? payload.jobs : [])
+    return expectArray(payload?.jobs, "Workable")
       .map(
         (job: any): RawJob => ({
           externalId: String(job.id ?? job.shortcode ?? ""),
@@ -418,8 +421,8 @@ const icims: LegacyProvider = {
       );
     const payload: any = await ctx.fetchJson(source.apiUrl);
     const rows =
-      payload?.jobs ?? payload?.items ?? payload?.searchResults ?? [];
-    return (Array.isArray(rows) ? rows : [])
+      payload?.jobs ?? payload?.items ?? payload?.searchResults;
+    return expectArray(rows, "iCIMS")
       .map(
         (job: any): RawJob => ({
           externalId: String(job.id ?? job.jobId ?? job.jobNumber ?? ""),
@@ -483,10 +486,13 @@ async function collectPublic(source:SourceConfig,ctx:FetchContext):Promise<Colle
         const rendered=await renderPublicPage(url,ctx);if(rendered){html=rendered;parsed=parsePublicPostings(html,url,source.company);const detail=!parsed.length?parseVisiblePosting(html,url,source.company):undefined;if(detail)parsed=[detail];}
       }
       jobs.push(...parsed);
-      if(!parsed.length || /sitemap/i.test(url)) {
+      if(source.exhaustive || !parsed.length || /sitemap/i.test(url)) {
         const links=[...html.matchAll(/href=["']([^"']+)["']/gi)].map(m=>m[1]);
         for(const m of html.matchAll(/<loc>\s*([^<]+)\s*<\/loc>/gi))links.push(m[1]);
         for(const link of links)try{const target=new URL(link.replaceAll('&amp;','&'),url);target.hash='';if(target.protocol==='https:' && !visited.includes(target.toString())&&!pending.includes(target.toString())&&/job|vacatur|career|position|werken.?bij|sitemap/i.test(target.pathname)&&target.hostname.replace(/^www\./,'')===new URL(source.careersUrl).hostname.replace(/^www\./,''))pending.push(target.toString());}catch{/* malformed link */}
+      }
+      if (source.exhaustive && url===source.careersUrl && /\bload\s+(?:(?:\d+\s+)?more)\b/i.test(html)) {
+        return {jobs,complete:false,error:"The public board shows additional results behind a load-more control"};
       }
     }catch(error){pending.unshift(url);return {jobs,complete:false,nextCursor:JSON.stringify({pending,visited}),error:error instanceof Error?error.message:String(error),httpStatus:error instanceof HttpError?error.status:undefined,retryable:error instanceof HttpError?error.retryable:true,retryAfterMs:error instanceof HttpError?error.retryAfterMs:undefined};}
   }
@@ -514,6 +520,11 @@ export const providers:Provider[]=legacyProviders.map(provider=>{const collect=a
   if(provider.id==='workday')return collectWorkday(source,ctx);
   if(provider.id==='browser')return collectPublic(source,ctx);
   if(provider.id==='smartrecruiters')return collectSmartRecruiters(source,ctx);
+  if(provider.id==='lever'&&source.exhaustive){
+    const jobs=await provider.fetch(source,ctx);
+    return jobs.length < 100 ? {jobs,complete:true}
+      : {jobs,complete:false,nextCursor:String(Number(source.cursor??0)+jobs.length)};
+  }
   return {jobs:await provider.fetch(source,ctx),complete:true};
 };return {...provider,collect,fetch:collect};});
 

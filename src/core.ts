@@ -169,13 +169,23 @@ export function stableJobId(provider: string, job: RawJob): string {
   return createHash("sha256").update(precise).digest("hex").slice(0, 24);
 }
 
+export function canonicalApplicationUrl(value?: string): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(canonicalizeUrl(value));
+    if (url.protocol === "https:" || url.protocol === "http:") {
+      if (url.pathname !== "/" || url.search) return url.href;
+    }
+  } catch { /* A missing or malformed application link supplies no identity. */ }
+}
+
 export function deduplicate(jobs: RawJob[]): {
   jobs: RawJob[];
   duplicateCount: number;
 } {
   const seenUrl = new Set<string>(),
     seenExternal = new Set<string>(),
-    seenFingerprint = new Set<string>();
+    seenApplication = new Map<string, Set<string>>();
   const result: RawJob[] = [];
   for (const job of jobs) {
     let url: string;
@@ -184,17 +194,23 @@ export function deduplicate(jobs: RawJob[]): {
     } catch {
       continue;
     }
-    const external = job.externalId?.trim().toLowerCase() ?? "";
-    const print = fingerprint(job);
+    const host = new URL(url).hostname;
+    const external = job.externalId ? stableJobId(host, job) : "";
+    const application = canonicalApplicationUrl(job.applyUrl);
+    const priorApplication = application ? seenApplication.get(application) : undefined;
     if (
       seenUrl.has(url) ||
       (external && seenExternal.has(external)) ||
-      seenFingerprint.has(print)
+      (priorApplication !== undefined && (!external || !priorApplication.has(host)))
     )
       continue;
     seenUrl.add(url);
     if (external) seenExternal.add(external);
-    seenFingerprint.add(print);
+    if (application && external) {
+      const hosts = priorApplication ?? new Set<string>();
+      hosts.add(host);
+      seenApplication.set(application, hosts);
+    } else if (application) seenApplication.set(application, new Set());
     result.push(job);
   }
   return { jobs: result, duplicateCount: jobs.length - result.length };

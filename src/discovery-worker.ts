@@ -1,8 +1,12 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { discover } from "./discovery.js";
 import type { DiscoveryDurationMinutes } from "./adaptive-discovery.js";
+import { Store } from "./database.js";
 
-type WorkerInput = { id: string; durationMinutes: DiscoveryDurationMinutes };
+type WorkerInput = { id: string; databasePath?:string } & (
+  {mode?:"adaptive";durationMinutes:DiscoveryDurationMinutes} |
+  {mode:"exhaustive";durationMinutes:number;resume?:boolean}
+);
 type WorkerCommand = { type: "cancel"; reason?: string };
 
 const port = parentPort;
@@ -16,10 +20,14 @@ const onMessage = (message: WorkerCommand) => {
 };
 port.on("message", onMessage);
 
+let store: Store | undefined;
 try {
+  if(input.databasePath)store=new Store(input.databasePath);
   await discover({
+    store,
     runId: input.id,
-    durationMinutes: input.durationMinutes,
+    ...(input.mode==="exhaustive" ? {mode:input.mode,exhaustiveMinutes:input.durationMinutes,resume:input.resume}
+      : {durationMinutes:input.durationMinutes}),
     signal: controller.signal,
     claimedRun: true,
   });
@@ -31,6 +39,7 @@ try {
     error: error instanceof Error ? error.message : String(error),
   });
 } finally {
+  store?.close();
   port.off("message", onMessage);
   port.close();
 }

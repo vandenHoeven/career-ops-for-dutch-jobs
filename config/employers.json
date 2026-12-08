@@ -25,11 +25,11 @@
   },
   {
     "id": "gemeente-middelburg",
-    "careersUrl": "https://www.middelburg.nl/vacature-beleidsmedewerker-cultuur",
+    "careersUrl": "https://www.middelburg.nl/vacatures-gemeente-middelburg",
     "provider": "browser",
-    "evidenceUrl": "https://www.middelburg.nl/vacature-beleidsmedewerker-cultuur",
-    "verifiedAt": "2026-10-29T23:05:32.177Z",
-    "verification": "Exact employer identity or official-site link plus successful public vacancy retrieval"
+    "evidenceUrl": "https://www.middelburg.nl/werken-voor-middelburg",
+    "verifiedAt": "2026-12-08",
+    "verification": "Official employer vacancies listing linked from its careers page"
   },
   {
     "id": "ing",
@@ -89,11 +89,11 @@
   },
   {
     "id": "optiver",
-    "careersUrl": "https://optiver.com/join-us/jobs/risk-finance-and-legal/chicago/compliance-intern-regulatory-advisory-2027-start/",
+    "careersUrl": "https://www.optiver.com/join-us/jobs/",
     "provider": "browser",
-    "evidenceUrl": "https://optiver.com/join-us/jobs/risk-finance-and-legal/chicago/compliance-intern-regulatory-advisory-2027-start/",
-    "verifiedAt": "2026-10-29T23:05:40.818Z",
-    "verification": "Exact employer identity or official-site link plus successful public vacancy retrieval"
+    "evidenceUrl": "https://www.optiver.com/join-us/",
+    "verifiedAt": "2026-12-08",
+    "verification": "Official employer vacancies listing linked from its careers page"
   },
   {
     "id": "philips",

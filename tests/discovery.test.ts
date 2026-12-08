@@ -60,15 +60,34 @@ test("malformed provider dates are stored as unknown without aborting discovery"
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
-test("unexpected discovery failures are finalized immediately",async()=>{
+test("malformed vacancies preserve valid siblings and report incomplete collection",async()=>{
   const dir=mkdtempSync(join(tmpdir(),"diego-run-failure-")),store=new Store(join(dir,"test.sqlite"));
-  const source:DiscoverySource={id:"fatal",label:"Fatal",license:"fixture",kind:"job-feed",async discover(){return{nextCursor:1,total:1,candidates:[{sourceId:"fatal",company:"Example",provider:"browser",jobs:[{company:"Example",title:"Data Scientist",location:"Amsterdam, Netherlands",url:"not-a-url",raw:{}}]}]}}};
+  const good = {company:"Example",title:"Data Scientist",location:"Amsterdam, Netherlands",url:"https://example.test/1",raw:{}};
+  const source:DiscoverySource={id:"fatal",label:"Fatal",license:"fixture",kind:"job-feed",async discover(){return{nextCursor:1,total:1,candidates:[{sourceId:"fatal",company:"Example",provider:"browser",jobs:[{...good,url:"not-a-url"},good]}]}}};
   try{
-    await assert.rejects(discover({runId:"fatal-run",store,sources:[source],limit:1}),/Invalid URL/);
+    const result = await discover({runId:"fatal-run",store,sources:[source],limit:1});
     const row=store.db.prepare("SELECT status,phase,finished_at FROM discovery_runs WHERE id='fatal-run'").get() as any;
-    assert.equal(row.status,"failed");assert.equal(row.phase,"failed");assert.ok(row.finished_at);
+    assert.equal(row.status,"partial");assert.equal(result.newJobs,1);assert.ok(row.finished_at);
     assert.equal((store.db.prepare("SELECT COUNT(*) count FROM discovery_run_tasks WHERE run_id='fatal-run'").get() as any).count,0);
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test("timed discovery follows an advancing empty page and records failed pulls",async()=>{
+  const store = new Store(":memory:");
+  const cursors:number[] = [];
+  const source:DiscoverySource = {id:"fixture",label:"Fixture",kind:"job-feed",license:"fixture",
+    async discover(_context,cursor){
+      cursors.push(cursor);
+      if (cursor === 0) return {candidates:[],nextCursor:1,total:2};
+      throw new Error("Fixture transport failure");
+    },
+  };
+  try {
+    const result = await discover({store,sources:[source],timeBudgetMs:2000});
+    assert.deepEqual(cursors,[0,1]);
+    assert.equal(result.errors,1);
+    assert.equal(result.status,"partial");
+  } finally {store.close();}
 });
 
 test("government detail uses its page URL when JobPosting metadata omits url", () => {

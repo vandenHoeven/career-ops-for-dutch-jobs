@@ -1,11 +1,12 @@
-import { processJob } from './processing.js';
+import { normalizeRawJob, processJob } from './processing.js';
 import { collectSource, checkpointCollection } from './collection.js';
 import { assessLocation } from './locations.js';
 import type { CollectionResult } from './types.js';
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { resolve } from "node:path";
-import { dataDir, loadProfile } from "./config.js";
+import { setTimeout as wait } from "node:timers/promises";
+import { dataDir, loadProfile, loadSources } from "./config.js";
 import {
   canonicalizeUrl,
   fingerprint,
@@ -22,6 +23,9 @@ import { resolveProvider } from "./providers.js";
 import { JOBSPY_SITES, JOBSPY_VERSION, configuredJobSpyCityQuery, configuredJobSpyQueries, jobSpyPreferredCitiesFromProfile } from "./jobspy.js";
 import { linkedInKeywordsFromProfile } from "./linkedin-guest.js";
 import { roleSearches } from "./role-search.js";
+import { profileFingerprint } from "./scoring.js";
+import { enrichPendingJobs } from "./quality.js";
+import { DEFAULT_EXHAUSTIVE_MINUTES, exhaustiveDuration, exhaustiveLimits, finishExhaustivePull, MAX_SESSION_PULLS, planExhaustive, selectExhaustiveUnit, type ExhaustiveCheckpoint, type ExhaustiveLimits } from "./exhaustive-search.js";
 import { ADAPTIVE_EXPLORATION_PRIOR_MS, ADAPTIVE_SEARCH_COOLDOWN_MS, ADAPTIVE_STRATEGY_VERSION, ADAPTIVE_TARGETED_PULLS, discoveryArmId, validateDiscoveryDuration, type AdaptiveRank, type DiscoveryDurationMinutes } from "./adaptive-discovery.js";
 import type {
   DiscoveryAttempt,
@@ -51,9 +55,11 @@ export interface DiscoverOptions {
   concurrency?: number;
   enrichmentLimit?:number;
   allocations?: DiscoveryAllocations;
-  mode?: DiscoveryRunMode;
+  mode?: DiscoveryRunMode | "exhaustive";
   claimedRun?: boolean;
   durationMinutes?: DiscoveryDurationMinutes;
+  exhaustiveMinutes?: number;
+  exhaustiveLimits?: Partial<ExhaustiveLimits>;
   /** Test-only millisecond override for the timed scheduler. */
   timeBudgetMs?: number;
 }
@@ -87,6 +93,7 @@ export interface DiscoveryPlan {
 export interface DiscoverResult {
   id: string;
   status: string;
+  exhaustive?: ReturnType<Store["exhaustiveCoverage"]>;
   processed: number;
   pending: number;
   employers: number;
@@ -252,7 +259,7 @@ async function fetchCandidate(
   candidate: DiscoveryCandidate,
   context: FetchContext,
   store: Store,
-  signal?:AbortSignal, timeoutMs=45_000,
+  signal?:AbortSignal, timeoutMs=45_000, exhaustive=false,
 ): Promise<CollectionResult> {
   if (candidate.jobs) return {jobs:candidate.jobs,complete:true};
   if (!candidate.boardUrl || !candidate.provider)
@@ -265,6 +272,7 @@ async function fetchCandidate(
     careersUrl: candidate.boardUrl,
     apiUrl: candidate.apiUrl,
     provider: candidate.provider ?? 'browser',
+    exhaustive,
   };
   return collectSource(store,source,context,signal,candidate,timeoutMs);
 }
@@ -279,6 +287,14 @@ function candidateId(candidate: DiscoveryCandidate): string {
       ...(candidate.jobs ?? []).map((job) => job.url),
     ].join("|"),
   );
+}
+function exhaustiveCandidateId(candidate: DiscoveryCandidate): string {
+  const rawUrl = candidate.boardUrl ?? (candidate.jobs?.length === 1 ? candidate.jobs[0].url : undefined);
+  if (rawUrl) {
+    try { return hash(canonicalizeUrl(rawUrl)); }
+    catch { /* Let processing report invalid rows with their source. */ }
+  }
+  return candidateId(candidate);
 }
 
 const minimumTargetedPulls = (sourceId: string) => sourceId === "linkedin-guest" || sourceId.startsWith("jobspy-") ? ADAPTIVE_TARGETED_PULLS : 0;
@@ -521,30 +537,53 @@ export async function discover(
   const store = options.store ?? new Store(),
     owned = !options.store,
     progress = options.onProgress ?? (() => {});
-  const adaptive=options.durationMinutes!==undefined||options.timeBudgetMs!==undefined,durationMinutes=adaptive?validateDiscoveryDuration(options.durationMinutes??10):undefined,timeBudgetMs=options.timeBudgetMs??(durationMinutes??10)*60_000;
+  const exhaustive = options.mode === "exhaustive";
+  const limits = exhaustive ? exhaustiveLimits(options.exhaustiveLimits) : undefined;
+  const adaptive = exhaustive || options.durationMinutes !== undefined || options.timeBudgetMs !== undefined;
+  const durationMinutes = exhaustive ? exhaustiveDuration(options.exhaustiveMinutes ?? DEFAULT_EXHAUSTIVE_MINUTES)
+    : adaptive ? validateDiscoveryDuration(options.durationMinutes??10) : undefined;
+  const timeBudgetMs = options.timeBudgetMs ?? (durationMinutes??10)*60_000;
   const limit = adaptive?5000:Math.min(Math.max(options.limit ?? 100, 1), 5000),
     timeoutMs = options.candidateTimeoutMs ?? 25_000;
   store.recoverStaleDiscoveryRuns();
-  const prior = options.resume
-    ? store.incompleteDiscoveryRun(options.source)
-    : null;
-  const mode:DiscoveryRunMode=adaptive?"adaptive":prior?validateDiscoveryMode(prior.row.mode):validateDiscoveryMode(options.mode),concurrency = adaptive?6:prior ? Math.min(Math.max(Number(prior.row.worker_count??4),1),8) : mode==="turbo"?8:validateDiscoveryWorkers(options.concurrency);
-  const configuredSources=options.sources??(mode==="refresh-known"?refreshKnownSources(store):options.source?getDiscoverySources(options.source):prioritySources(store,getDiscoverySources()));
+  const savedExhaustive = exhaustive && options.runId ? store.db.prepare("SELECT * FROM discovery_runs WHERE id=? AND mode='exhaustive'").get(options.runId) : undefined;
+  const savedCampaign = savedExhaustive?.exhaustive_json ? JSON.parse(String(savedExhaustive.exhaustive_json)) as ExhaustiveCheckpoint : undefined;
+  if (exhaustive && options.resume && !savedExhaustive) {
+    if (owned) store.close();
+    throw Object.assign(new Error("Exhaustive Search run not found"),{statusCode:404});
+  }
+  if (options.resume && savedCampaign && profileFingerprint(savedCampaign.profile)!==profileFingerprint(await loadProfile(store.db))) {
+    if (owned) store.close();
+    throw Object.assign(new Error("The search profile changed. Restore the original profile to resume this search."),{statusCode:409});
+  }
+  const prior = exhaustive ? options.resume && savedExhaustive ? {id:options.runId!,row:savedExhaustive} : null
+    : options.resume ? store.incompleteDiscoveryRun(options.source) : null;
+  const mode:DiscoveryRunMode|"exhaustive"=exhaustive?"exhaustive":adaptive?"adaptive":prior?validateDiscoveryMode(prior.row.mode):validateDiscoveryMode(options.mode),concurrency = adaptive?6:prior ? Math.min(Math.max(Number(prior.row.worker_count??4),1),8) : mode==="turbo"?8:validateDiscoveryWorkers(options.concurrency);
+  let configuredSources=options.sources??(exhaustive?[]:mode==="refresh-known"?refreshKnownSources(store):options.source?getDiscoverySources(options.source):prioritySources(store,getDiscoverySources()));
   const requestedPlan=!adaptive&&!options.sources&&!options.source?(mode==="turbo"?buildTurboDiscoveryPlan(limit,configuredSources,store):buildDiscoveryPlan(limit,configuredSources,mode==="refresh-known"?{linkedin:0,jobspy:0,priority:limit,native:0,directories:0}:options.allocations,store,mode==="balanced"||mode==="fresh")):undefined;
   const id = prior?.id ?? options.runId ?? randomUUID(),
     scanId = `discovery-${id}`,
     started = Date.now();
   if (!prior) {
-    if(!options.claimedRun){const claimed=adaptive?store.claimTimedDiscoveryRun(id,timeBudgetMs):store.claimDiscoveryRun(id,options.source,limit,requestedPlan,mode,concurrency);if(!claimed.claimed)throw Object.assign(new Error("A discovery run is already active"),{statusCode:409,activeRun:claimed.activeRun});}
+    if(!options.claimedRun){const claimed=exhaustive?store.claimExhaustiveRun(id,timeBudgetMs):adaptive?store.claimTimedDiscoveryRun(id,timeBudgetMs):store.claimDiscoveryRun(id,options.source,limit,requestedPlan,mode,concurrency);if(!claimed.claimed)throw Object.assign(new Error("A discovery run is already active"),{statusCode:409,activeRun:claimed.activeRun});}
     else if(requestedPlan)store.saveDiscoveryPlan(id,requestedPlan);
     store.startRun(scanId, "discovery");
-    if(requestedPlan){
+    if(requestedPlan&&mode!=="exhaustive"){
       try{const forecast=store.discoveryForecast(limit,requestedPlan.allocations,mode,requestedPlan.sources.map(row=>({sourceId:row.id,label:row.label,category:row.category,planned:row.planned})));store.saveDiscoveryForecast(id,{limit,mode,allocations:requestedPlan.allocations,sources:requestedPlan.sources.map(row=>({id:row.id,planned:row.planned}))},forecast);}
       catch(error){store.recordDiscoveryEvent(id,{phase:"planning",type:"forecast-snapshot-failed",level:"error",message:error instanceof Error?error.message:String(error)});}
     }
-  } else if(!options.claimedRun)store.resumeDiscoveryRun(id);
-  store.recordDiscoveryEvent(id,{phase:"planning",type:prior?"run-resumed":"run-started",message:prior?`Resumed ${mode} discovery with its persisted queue`:adaptive?`Started adaptive discovery for ${durationMinutes} minutes`:`Started ${mode} discovery with a budget of ${limit}`});
-  if(adaptive)store.recordDiscoveryEvent(id,{phase:"planning",type:"adaptive-sources-configured",message:`Configured ${configuredSources.length} sources, including ${configuredSources.filter(source=>source.id==='linkedin-guest'||source.id.startsWith('jobspy-')).map(source=>source.label).join(', ')||'no targeted job feeds'}`,metadata:{sourceIds:configuredSources.map(source=>source.id),targetedSourceIds:configuredSources.filter(source=>source.id==='linkedin-guest'||source.id.startsWith('jobspy-')).map(source=>source.id)}});
+  } else if(!options.claimedRun) {
+    if (exhaustive) {
+      const claim = store.claimExhaustiveRun(id,timeBudgetMs,true);
+      if (!claim.claimed) throw Object.assign(new Error("A discovery run is already active"),{statusCode:409,activeRun:claim.activeRun});
+    } else store.resumeDiscoveryRun(id);
+  }
+  if (exhaustive && prior) {
+    if (!store.db.prepare("SELECT 1 FROM scan_runs WHERE id=?").get(scanId)) store.startRun(scanId,"discovery");
+    else store.db.prepare("UPDATE scan_runs SET status='running',finished_at=NULL WHERE id=?").run(scanId);
+  }
+  store.recordDiscoveryEvent(id,{phase:"planning",type:prior?"run-resumed":"run-started",message:prior?`Resumed ${mode} discovery with its persisted queue`:exhaustive?`Started Exhaustive Search with a ${durationMinutes}-minute session budget`:adaptive?`Started adaptive discovery for ${durationMinutes} minutes`:`Started ${mode} discovery with a budget of ${limit}`});
+  if(adaptive&&!exhaustive)store.recordDiscoveryEvent(id,{phase:"planning",type:"adaptive-sources-configured",message:`Configured ${configuredSources.length} sources, including ${configuredSources.filter(source=>source.id==='linkedin-guest'||source.id.startsWith('jobspy-')).map(source=>source.label).join(', ')||'no targeted job feeds'}`,metadata:{sourceIds:configuredSources.map(source=>source.id),targetedSourceIds:configuredSources.filter(source=>source.id==='linkedin-guest'||source.id.startsWith('jobspy-')).map(source=>source.id)}});
   const traceContext=new AsyncLocalStorage<{sourceId?:string;candidateId?:string;workerId?:string;phase:string}>();
   const context =
     options.context ??
@@ -552,8 +591,19 @@ export async function discover(
       cacheDir: resolve(dataDir, "cache/discovery"),
       cacheTtlMs: 30 * 60_000,
       timeoutMs: Math.min(10_000,timeoutMs),
-      retries: 1,
-      onEvent:event=>{try{const active=traceContext.getStore();store.recordDiscoveryEvent(id,{phase:active?.phase??"http",type:`http-${event.type}`,level:event.type==="error"?"error":"info",message:event.message??`${event.type} ${event.status??""}`.trim(),sourceId:active?.sourceId,candidateId:active?.candidateId,workerId:active?.workerId,url:event.url,attempt:event.attempt,httpStatus:event.status,durationMs:event.durationMs,metadata:event.retryAfterMs?{retryAfterMs:event.retryAfterMs}:undefined});}catch{/* Telemetry must never make a public-source request fail. */}},
+      retries: exhaustive ? 0 : 1,
+      onEvent: event => {
+        const active = traceContext.getStore();
+        try {
+          store.recordDiscoveryEvent(id, {
+            ...active, phase: active?.phase ?? "http", type: `http-${event.type}`,
+            level: event.type === "error" ? "error" : "info",
+            message: event.message ?? `${event.type} ${event.status ?? ""}`.trim(),
+            url: event.url, attempt: event.attempt, httpStatus: event.status, durationMs: event.durationMs,
+            metadata: event.retryAfterMs ? { retryAfterMs: event.retryAfterMs } : undefined,
+          });
+        } catch { /* Telemetry cannot fail a public-source request. */ }
+      },
     });
   const controller = new AbortController(),
     abort = () => {
@@ -573,7 +623,15 @@ export async function discover(
       )
       .run(new Date().toISOString(), id);
   }, 5000);
-  const deadlineAt=adaptive?started+timeBudgetMs:Number.POSITIVE_INFINITY,drainDeadlineAt=adaptive?deadlineAt+30_000:Number.POSITIVE_INFINITY;
+  const claimedDeadline = exhaustive ? Date.parse(String(store.db.prepare("SELECT deadline_at FROM discovery_runs WHERE id=?").get(id)?.deadline_at)) : NaN;
+  const deadlineAt=adaptive?(Number.isFinite(claimedDeadline)?claimedDeadline:started+timeBudgetMs):Number.POSITIVE_INFINITY;
+  const drainDeadlineAt=adaptive?deadlineAt+30_000:Number.POSITIVE_INFINITY;
+  let budgetExpired = false;
+  const budgetTimer = exhaustive ? setTimeout(() => {
+    if (controller.signal.aborted) return;
+    budgetExpired = true;
+    controller.abort(new Error("Exhaustive Search session budget reached"));
+  },Math.max(1,deadlineAt-Date.now())) : undefined;
   const adaptiveCursors = new Map(configuredSources.map(source => [source.id, source.id === "known-netherlands" ? 0 : store.discoveryCursor(source.id)]));
   const adaptivePullCounts = new Map<string, number>(), adaptiveExhausted = new Set<string>();
   const adaptiveArmsBySource = new Map<string, DiscoverySourceArm[]>(), adaptiveArmProgress = new Map<string, ArmProgress>();
@@ -591,7 +649,7 @@ export async function discover(
             candidate,
           })),
         );
-      else if(!adaptive)
+      else if(!adaptive && mode!=="exhaustive")
         sourceErrors = await buildQueue(
           id,
           limit,
@@ -606,7 +664,8 @@ export async function discover(
           mode,
         );
     }
-    const profile = await loadProfile(store.db),
+    let campaign = savedCampaign;
+    const profile = campaign?.profile ?? await loadProfile(store.db),
       saved = prior?.row,
       counts: Counts = saved
         ? {
@@ -634,21 +693,123 @@ export async function discover(
             enrichmentFailures: Number(saved.enrichment_failure_count ?? 0),
           }
         : zeroCounts();
-    if(adaptive)for(const source of configuredSources)if(source.listArms)adaptiveArmsBySource.set(source.id,await source.listArms());
+    if (exhaustive) {
+      const boards = savedExhaustive?.exhaustive_boards_json ? JSON.parse(String(savedExhaustive.exhaustive_boards_json)) as DiscoveryCandidate[]
+        : !options.sources && !options.source ? store.db.prepare(`SELECT b.board_url,e.canonical_name,b.provider,b.api_url
+          FROM employer_boards b JOIN employers e ON e.id=b.employer_id
+          WHERE COALESCE(b.provider,'') NOT IN ('government','academictransfer')
+          ORDER BY b.last_checked_at,b.board_url`).all().map(row=>({
+            sourceId:"known-netherlands", company:String(row.canonical_name),boardUrl:String(row.board_url),
+            provider:(row.provider??"browser") as DiscoveryCandidate["provider"],apiUrl:row.api_url?String(row.api_url):undefined,
+          })) : [];
+      if (!savedExhaustive?.exhaustive_boards_json && !options.sources && !options.source) {
+        const merged = new Map(boards.map(board=>[exhaustiveCandidateId(board),board]));
+        for (const source of await loadSources()) {
+          const board: DiscoveryCandidate = {sourceId:"known-netherlands",company:source.company,
+            boardUrl:source.careersUrl,apiUrl:source.apiUrl,provider:resolveProvider(source).id};
+          merged.set(exhaustiveCandidateId(board),board);
+        }
+        boards.splice(0,boards.length,...merged.values());
+      }
+      configuredSources = options.sources ?? getDiscoverySources(options.source,profile);
+      if (boards.length) configuredSources = [{
+        ...knownNetherlandsSource,kind:"board-directory",license:"Known public employer boards",
+        async discover(_context,cursor,limit) { return {candidates:boards.slice(cursor,cursor+limit),nextCursor:cursor+limit,total:boards.length}; },
+      },...configuredSources];
+      campaign ??= await planExhaustive(profile,configuredSources,String(store.db.prepare("SELECT started_at FROM discovery_runs WHERE id=?").get(id)?.started_at),
+        sourceId=>store.discoveryCursor(sourceId),limits);
+      campaign.stop = undefined;
+      store.saveExhaustiveCheckpoint(id,campaign,savedExhaustive?.exhaustive_boards_json ? undefined : boards);
+    } else if(adaptive)for(const source of configuredSources)if(source.listArms)adaptiveArmsBySource.set(source.id,await source.listArms());
     const employerIds = new Set<string>(),
       circuit = new Map<string, number>(),providerCircuit=new Map<string,number>(),reportedProviderCircuits=new Set<string>();
     counts.errors += sourceErrors;
+    let sessionPulls = 0;
+    const sourcesById = new Map(configuredSources.map(source => [source.id,source]));
+    const pullExhaustive = async () => {
+      if (!campaign || sessionPulls >= MAX_SESSION_PULLS) return [];
+      const state = campaign;
+      const unit = selectExhaustiveUnit(state,Date.now());
+      if (!unit) return [];
+      const source = sourcesById.get(unit.sourceId);
+      if (!source) {
+        unit.issue = "Source is currently disabled";
+        unit.retryAt = Date.now()+60_000;
+        store.saveExhaustiveCheckpoint(id,state);
+        return [];
+      }
+      sessionPulls++;
+      const cursor = unit.cursor, startedAt = new Date().toISOString();
+      const request = unit.arm ? 25 : 10;
+      const armId = unit.arm?.id ?? `source:${source.id}`;
+      const label = unit.arm?.label ?? source.label;
+      const pullStarted = Date.now();
+      store.registerDiscoverySource(source);
+      store.updateDiscoveryPhase(id,"querying-sources",`Searching ${label}`);
+      try {
+        const batch = await bounded(Math.min(timeoutMs,Math.max(1,deadlineAt-Date.now())),controller.signal,signal => {
+          const scoped = signaledContext(context,signal);
+          const window = {asOf:state.asOf,signal};
+          return traceContext.run({phase:"querying-sources",sourceId:source.id},() => unit.arm && source.discoverArm
+            ? source.discoverArm(scoped,unit.arm,request,cursor,window)
+            : source.discover(scoped,cursor,request,window));
+        });
+        if (batch.exhaustedReason === "cooling-down") throw new HttpError("Source is cooling down",429);
+        const rows = batch.candidates.map(candidate => ({id:exhaustiveCandidateId(candidate),candidate}));
+        const seen = new Set(rows.map(row=>row.id));
+        const signature = seen.size ? hash([...seen].sort().join("|")) : undefined;
+        const pulled = store.appendDiscoveryCandidates(id,rows,({queued,duplicates}) => {
+          finishExhaustivePull(unit,{nextCursor:batch.nextCursor,total:batch.total,end:batch.exhaustedReason,
+            candidates:rows.length,added:queued,signature},state.limits);
+          store.saveExhaustiveCheckpoint(id,state);
+          if (unit.directory) store.updateDiscoverySource(source.id,unit.status==="exhausted"?0:unit.cursor,batch.total,rows.length);
+          store.db.prepare("UPDATE discovery_runs SET queued_count=queued_count+? WHERE id=?").run(queued,id);
+          store.recordDiscoveryPull({runId:id,armId,sourceId:source.id,label,startedAt,durationMs:Date.now()-pullStarted,cursor,
+            requested:request,returned:rows.length,eligible:rows.length,duplicates,
+            metadata:{page:unit.pulls,searchArm:unit.arm?.metadata,nextCursor:unit.cursor,status:unit.status,queuedUnique:queued},
+          });
+        });
+        return pulled.added;
+      } catch (error) {
+        if (controller.signal.aborted) return [];
+        const failure = classifyError(error);
+        const delay = Math.max(error instanceof HttpError ? error.retryAfterMs ?? 0 : 0,
+          Math.min(60_000,1_000*2**Math.min(unit.failures??0,6)));
+        unit.pulls++;
+        unit.failures = (unit.failures??0)+1;
+        unit.issue = failure.message;
+        unit.retryAt = Date.now()+(failure.retryable ? delay : 60_000);
+        if (failure.result === "rate-limited") state.sourceRetryAt[source.id] = unit.retryAt;
+        counts.errors++;
+        if (failure.retryable) counts.retryableErrors++;
+        else counts.permanentErrors++;
+        store.transaction(()=>{
+          store.saveExhaustiveCheckpoint(id,state);
+          store.recordDiscoveryPull({runId:id,armId,sourceId:source.id,label,startedAt,durationMs:Date.now()-pullStarted,cursor,
+            requested:request,returned:0,eligible:0,failures:1,metadata:{error:failure.message,retryAt:unit.retryAt},
+          });
+        });
+        return [];
+      }
+    };
+    let rankingSnapshot: { at:number; sources:AdaptiveRank[]; arms:Map<string,AdaptiveRank[]> } | undefined;
     const pullAdaptive = async (): Promise<Array<{ ordinal: number; candidateId: string; candidate: DiscoveryCandidate }>> => {
       if (!adaptive || Date.now() >= deadlineAt || adaptiveExhausted.size >= configuredSources.length) return [];
-      const ranking = store.adaptiveArmRanking(configuredSources.map(source => ({ id: source.id, label: source.label })));
-      const rankBySource = new Map<string, AdaptiveRank>(ranking.map(row => [row.sourceId, row]));
+      if (!rankingSnapshot || Date.now() - rankingSnapshot.at >= 30_000) {
+        rankingSnapshot = {
+          at:Date.now(),
+          sources:store.adaptiveArmRanking(configuredSources),
+          arms:store.adaptiveSearchArmRankings(adaptiveArmsBySource),
+        };
+      }
+      const rankBySource = new Map<string, AdaptiveRank>(rankingSnapshot.sources.map(row => [row.sourceId, row]));
       const armChoice = new Map<string, { arm: DiscoverySourceArm; rank: AdaptiveRank; progress?: ArmProgress }>();
       const now = Date.now();
       for (const source of configuredSources) {
         if (adaptiveExhausted.has(source.id)) continue;
         const arms = adaptiveArmsBySource.get(source.id);
         if (!arms?.length) continue;
-        const ranked = new Map<string, AdaptiveRank>(store.adaptiveSearchArmRanking(source.id, arms).map(rank => [rank.armId, rank]));
+        const ranked = new Map((rankingSnapshot.arms.get(source.id) ?? []).map(rank => [rank.armId, rank]));
         const available = arms.flatMap(arm => {
           const rank = ranked.get(arm.id);
           const progress = adaptiveArmProgress.get(arm.id);
@@ -721,12 +882,13 @@ export async function discover(
         });
         const batch = await bounded(Math.min(timeoutMs, Math.max(1000, deadlineAt - Date.now())), controller.signal, active => {
           const sourceContext = signaledContext(context, active);
-          return choice && source.discoverArm
-            ? source.discoverArm(sourceContext, choice.arm, request, cursor)
-            : source.discover(sourceContext, cursor, request);
+          return traceContext.run({ phase: "querying-sources", sourceId: source.id }, () =>
+            choice && source.discoverArm
+              ? source.discoverArm(sourceContext, choice.arm, request, cursor)
+              : source.discover(sourceContext, cursor, request));
         });
         const pullArm = batch.arm ?? choice?.arm;
-        const reachedEnd = Boolean(batch.exhaustedReason) || !batch.candidates.length || batch.nextCursor <= cursor
+        const reachedEnd = Boolean(batch.exhaustedReason) || batch.nextCursor <= cursor
           || (batch.total !== undefined && batch.nextCursor >= batch.total);
         const pageLimit = source.id === "linkedin-guest" && page === 2 && !reachedEnd;
         if (choice && page !== undefined) {
@@ -739,12 +901,10 @@ export async function discover(
         store.updateDiscoverySource(source.id, batch.nextCursor, batch.total, batch.candidates.length);
 
         const eligible = batch.candidates.filter(candidate => !candidate.boardUrl || store.candidateDisposition(candidate, "balanced") !== "skipped-recent");
-        const priorIds = new Set(store.discoveryQueue(id, ["pending", "completed", "expired"]).map(item => item.candidateId));
-        const enqueue = store.enqueueDiscoveryCandidates(id, eligible.map(candidate => ({
+        const enqueue = store.appendDiscoveryCandidates(id, eligible.map(candidate => ({
           id: candidateId(candidate), candidate: { ...candidate, contributingSources: [candidate.sourceId] },
         })));
-        const all = store.discoveryQueue(id);
-        store.db.prepare("UPDATE discovery_runs SET queued_count=? WHERE id=?").run(counts.processed + all.length, id);
+        store.db.prepare("UPDATE discovery_runs SET queued_count=queued_count+? WHERE id=?").run(enqueue.queued,id);
         store.recordDiscoveryPull({
           runId: id, armId: pullArm?.id ?? `source:${source.id}`, sourceId: source.id, label: pullArm?.label ?? source.label,
           startedAt, durationMs: Date.now() - pullStarted, cursor, requested: request, returned: batch.candidates.length,
@@ -754,10 +914,12 @@ export async function discover(
             queuedUnique: enqueue.queued, exhaustedReason: batch.exhaustedReason ?? (pageLimit ? "run-page-limit" : reachedEnd ? "end-of-results" : undefined),
           },
         });
-        return all.filter(item => !priorIds.has(item.candidateId));
+        return enqueue.added;
       } catch (error) {
         const failure = classifyError(error);
-        sourceErrors++;
+        counts.errors++;
+        if (failure.retryable) counts.retryableErrors++;
+        else counts.permanentErrors++;
         if (choice) adaptiveArmProgress.set(choice.arm.id, { cursor, pulls: page ?? 1, done: true });
         else adaptiveExhausted.add(source.id);
         store.updateDiscoverySource(source.id, cursor, undefined, 0, failure.message);
@@ -771,8 +933,11 @@ export async function discover(
         return [];
       }
     };
-    if(adaptive)await pullAdaptive();
-    const queue = store.discoveryQueue(id);
+    if (exhaustive) {
+      store.db.prepare("UPDATE discovery_queue SET retry_at=NULL WHERE run_id=? AND retry_at<=?").run(id,new Date().toISOString());
+      if (options.resume) store.db.prepare("UPDATE discovery_queue SET status='pending' WHERE run_id=? AND status='blocked'").run(id);
+    }
+    const queue = store.discoveryQueue(id,["pending"],exhaustive);
     store.db.prepare("UPDATE discovery_runs SET queued_count=MAX(queued_count,?) WHERE id=?").run(counts.processed+queue.length,id);
     store.updateDiscoveryPhase(id,"processing",`Processing ${queue.length} queued candidates with ${concurrency} workers`);
     progress(
@@ -841,8 +1006,27 @@ export async function discover(
                     );
                 }
                 store.updateDiscoveryTask(id,idValue,"fetching-vacancies",{detail:`Fetching vacancies from ${candidate.provider??"embedded feed"}`});
-                const collectionStarted=Date.now();try{collection = await fetchCandidate(candidate, activeContext, store, signal, timeoutMs);}finally{collectionDurationMs=Date.now()-collectionStarted;}
-                return collection.jobs;
+                const collectionStarted=Date.now();try{collection = await fetchCandidate(candidate, activeContext, store, signal, timeoutMs,exhaustive);}finally{collectionDurationMs=Date.now()-collectionStarted;}
+                const valid: RawJob[] = [];
+                let rejected = 0;
+                for (const raw of collection.jobs) {
+                  try {
+                    const job = normalizeRawJob(raw);
+                    const url = new URL(job.url);
+                    if (!job.title.trim() || !job.company.trim() || !["https:", "http:"].includes(url.protocol)) {
+                      throw new Error("Missing title, company or public vacancy URL");
+                    }
+                    valid.push(job);
+                  } catch { rejected++; }
+                }
+                if (rejected) {
+                  const message = `Rejected ${rejected} malformed vacancy records`;
+                  store.recordDiscoveryEvent(id,{phase:"processing",type:"vacancy-rows-rejected",level:"error",
+                    sourceId:candidate.sourceId,candidateId:idValue,workerId,message,metadata:{rejected}});
+                  collection = {...collection, complete:false, error:collection.error ?? message,
+                    retryable:collection.error ? collection.retryable : false};
+                }
+                return valid;
               })();
             store.updateDiscoveryTask(id,idValue,"evaluating",{detail:`Evaluating ${jobs.length} fetched vacancies`});
             if (!jobs.length) result = "empty-board";
@@ -868,7 +1052,9 @@ export async function discover(
           // Collected records are committed even when cancellation arrives mid-chunk.
           const actualCompany =
             nlJobs[0]?.company || jobs[0]?.company || candidate.company;
-          const normalizedCandidate = { ...candidate, company: actualCompany };
+          const normalizedCandidate = { ...candidate, company: actualCompany,
+            ...(exhaustive && collection && !collection.complete && !candidate.jobs ? {exhaustiveCollection:{cursor:collection.nextCursor}} : {}),
+          };
           const collectionPartial=collection ? !collection.complete : false, continuation=collection?.nextCursor;
           if(collection?.error){const failure=classifyError(new HttpError(collection.error,collection.httpStatus,collection.retryable??true,collection.retryAfterMs));result=failure.result;errorMessage=collection.error;retryable=failure.retryable;}
           const attempt: DiscoveryAttempt = {
@@ -924,9 +1110,11 @@ export async function discover(
             store.recordBenchmarkBoardAttempt(normalizedCandidate);
             if(employerId)for(const job of jobs){
               const needsEnrichment=(job.description?.trim().length??0)<160;
-              const processed=processJob(job,{store,profile,sourceId:candidate.sourceId,provider:candidate.provider??'browser',scanId,discoveryRunId:id,candidateId:idValue,boardUrl:candidate.boardUrl,candidate:normalizedCandidate,employerId,enrichmentStatus:needsEnrichment?'pending':'not-needed'});
+              const processed=processJob(job,{store,profile,sourceId:candidate.sourceId,provider:candidate.provider??'browser',scanId,discoveryRunId:id,candidateId:idValue,boardUrl:candidate.boardUrl,candidate:normalizedCandidate,employerId,enrichmentStatus:needsEnrichment?'pending':'not-needed',publicationWindowEnd:campaign?.asOf});
               const netherlands=isNetherlandsJob(processed.job,profile);
-              if(netherlands){store.observeVacancy(employerId,candidate.sourceId,processed.job,fingerprint(processed.job),processed.decision.retain);if(adaptive&&processed.id)store.recordDiscoveryOutcome(id,processed.id,normalizedCandidate,processed.job.postedAt,{isNew:processed.write==='new',matchState:processed.decision.matchState});}
+              if(netherlands)store.observeVacancy(employerId,candidate.sourceId,processed.job,fingerprint(processed.job),processed.decision.retain);
+              if(adaptive&&(netherlands||exhaustive)&&processed.id)store.recordDiscoveryOutcome(id,processed.id,normalizedCandidate,processed.job.postedAt,
+                {isNew:processed.write==='new',matchState:processed.decision.matchState});
               if(netherlands&&processed.decision.retain){matches++;processed.write==='new'?newJobs++:refreshedJobs++;if((processed.job.description?.trim().length??0)<160){counts.descriptionCandidates++;counts.deferredEnrichments++;}if(processed.decision.evidence?.matchedFrom==='description')counts.descriptionMatches++;}
               else counts.nonmatching++;
             }
@@ -938,7 +1126,17 @@ export async function discover(
             attempt.profileMatches = matches;
             store.recordDiscoveryAttempt(attempt);
             store.updateCandidateHealth(idValue, attempt);
-            store.markDiscoveryQueue(id, idValue, "completed", result);
+            if (exhaustive && controller.signal.aborted && (result==="timeout" || collectionPartial || !collection)) {
+              store.db.prepare("UPDATE discovery_queue SET status='pending',result=?,retry_at=NULL,candidate_json=? WHERE run_id=? AND candidate_id=?")
+                .run(result,JSON.stringify(normalizedCandidate),id,idValue);
+            } else if (exhaustive && (retryable || (collectionPartial && continuation && !errorMessage))) {
+              const retryAt = retryable ? new Date(Date.now()+Math.max(collection?.retryAfterMs??0,15_000)).toISOString() : null;
+              store.db.prepare("UPDATE discovery_queue SET status='pending',result=?,retry_at=?,candidate_json=? WHERE run_id=? AND candidate_id=?")
+                .run(result,retryAt,JSON.stringify(normalizedCandidate),id,idValue);
+            } else {
+              const blocked = exhaustive && (collectionPartial || ["unsupported","invalid-record","parse-error"].includes(result));
+              store.markDiscoveryQueue(id,idValue,blocked?"blocked":"completed",result);
+            }
           });
           if (["network-error", "rate-limited", "timeout"].includes(result))
             {const provider=schedulingProvider(candidate);circuit.set(key, (circuit.get(key) ?? 0) + 1);providerCircuit.set(provider,(providerCircuit.get(provider)??0)+1);}
@@ -962,9 +1160,17 @@ export async function discover(
       const key=destinationHost(item.candidate),provider=schedulingProvider(item.candidate);
       return (circuit.get(key)??0)<5&&(providerCircuit.get(provider)??0)<5;
     };
-    while((active.size||(!adaptive&&waiting.length)||(adaptive&&Date.now()<deadlineAt&&(waiting.length||adaptiveExhausted.size<configuredSources.length)))&&!controller.signal.aborted){
-      const launchableWaiting=waiting.filter(circuitAllows).length;
-      if(adaptive&&Date.now()<deadlineAt&&launchableWaiting<currentConcurrency*2&&adaptiveExhausted.size<configuredSources.length){const added=await pullAdaptive();const known=new Set(waiting.map(item=>item.candidateId));for(const item of added)if(!known.has(item.candidateId))waiting.push(item);}
+    let sourcePull: Promise<void> | undefined;
+    const availableUnit = () => campaign && sessionPulls < MAX_SESSION_PULLS ? selectExhaustiveUnit(campaign,Date.now()) : undefined;
+    const canPull = () => exhaustive ? Boolean(availableUnit()) : adaptiveExhausted.size<configuredSources.length;
+    const nearRetry = () => {
+      if (!campaign || sessionPulls>=MAX_SESSION_PULLS) return undefined;
+      const now = Date.now();
+      const retryAt = Math.min(...campaign.units.filter(unit=>unit.status==="pending"&&!unit.directory && (unit.failures??0)<3)
+        .map(unit=>Math.max(unit.retryAt??0,campaign!.sourceRetryAt[unit.sourceId]??0)).filter(time=>time>now));
+      return retryAt < Math.min(deadlineAt,now+5_000) ? retryAt : undefined;
+    };
+    while((active.size||sourcePull||(!adaptive&&waiting.length)||(adaptive&&Date.now()<deadlineAt&&(waiting.length||canPull()||nearRetry())))&&!controller.signal.aborted){
       let launched=false;
       if(adaptive){scoreWaiting();waiting.sort((a,b)=>(candidateScores.get(b.candidateId)??0)-(candidateScores.get(a.candidateId)??0)||a.ordinal-b.ordinal);}
       while(active.size<currentConcurrency&&availableSlots.length&&(!adaptive||Date.now()<deadlineAt)){
@@ -973,15 +1179,34 @@ export async function discover(
         const [item]=waiting.splice(index,1),key=destinationHost(item.candidate),provider=schedulingProvider(item.candidate),slot=availableSlots.shift()!,promise=executeCandidate(item,`worker-${slot}`);
         hostUse.set(key,(hostUse.get(key)??0)+1);providerUse.set(provider,(providerUse.get(provider)??0)+1);active.add(promise);launched=true;
         const release=(outcome?:any)=>{hostUse.set(key,Math.max(0,(hostUse.get(key)??1)-1));providerUse.set(provider,Math.max(0,(providerUse.get(provider)??1)-1));active.delete(promise);availableSlots.push(slot);if(adaptive&&outcome){const recent=providerRecentFailures.get(provider)??[];recent.push(operationalFailures.has(outcome.result));if(recent.length>20)recent.shift();providerRecentFailures.set(provider,recent);const rate=recent.filter(Boolean).length/recent.length,priorLimit=providerLimit(provider),maximum=baseProviderLimit(provider),nextLimit=rate>.2?Math.max(1,priorLimit-1):recent.length>=5&&rate<.1?Math.min(maximum,priorLimit+1):priorLimit;if(nextLimit!==priorLimit){adaptiveProviderLimits.set(provider,nextLimit);store.recordDiscoveryEvent(id,{phase:"processing",type:"provider-concurrency-adjusted",level:nextLimit<priorLimit?"error":"info",message:`${provider} concurrency ${nextLimit<priorLimit?'reduced':'increased'} from ${priorLimit} to ${nextLimit}`,metadata:{provider,priorLimit,nextLimit,recentFailureRate:rate,sampleSize:recent.length}});}store.db.prepare("UPDATE discovery_runs SET current_concurrency=?,worker_count=? WHERE id=?").run(currentConcurrency,currentConcurrency,id);}};
-        void promise.then(release,()=>release());
+        void promise.then(outcome => {
+          release(outcome);
+          if (exhaustive && !controller.signal.aborted) {
+            const retry = store.db.prepare("SELECT candidate_json FROM discovery_queue WHERE run_id=? AND candidate_id=? AND status='pending' AND retry_at IS NULL").get(id,item.candidateId);
+            if (retry) waiting.push({...item,candidate:JSON.parse(String(retry.candidate_json))});
+          }
+        },()=>release());
       }
-      if(active.size){if(adaptive&&Date.now()>=drainDeadlineAt){controller.abort(new Error("Discovery drain deadline reached"));break;}await Promise.race(active);await new Promise<void>(resolve=>setImmediate(resolve));}
+      if(adaptive&&!sourcePull&&Date.now()<deadlineAt&&waiting.filter(circuitAllows).length<currentConcurrency*2&&canPull()
+        && (!availableUnit()?.directory || (!waiting.length && !active.size))){
+        sourcePull=(exhaustive?pullExhaustive():pullAdaptive()).then(added=>{waiting.push(...added);}).finally(()=>{sourcePull=undefined;});
+      }
+      const inFlight = [...active];
+      if(sourcePull)inFlight.push(sourcePull);
+      if(inFlight.length){if(adaptive&&Date.now()>=drainDeadlineAt){controller.abort(new Error("Discovery drain deadline reached"));break;}await Promise.race(inFlight);await new Promise<void>(resolve=>setImmediate(resolve));}
       else if(!launched){
+        const retryAt = nearRetry();
+        if (retryAt) {
+          await wait(Math.max(1,retryAt-Date.now()),undefined,{signal:controller.signal}).catch(error=>{
+            if (!controller.signal.aborted) throw error;
+          });
+          continue;
+        }
         for(const [provider,failures] of providerCircuit)if(failures>=5&&!reportedProviderCircuits.has(provider)){
           reportedProviderCircuits.add(provider);
           store.recordDiscoveryEvent(id,{phase:"processing",type:"provider-circuit-open",level:"error",message:`${provider} paused after ${failures} consecutive transient failures`,metadata:{provider,failures,pending:waiting.filter(item=>schedulingProvider(item.candidate)===provider).length}});
         }
-        if(adaptive&&Date.now()<deadlineAt&&adaptiveExhausted.size<configuredSources.length){
+        if(adaptive&&!exhaustive&&Date.now()<deadlineAt&&canPull()){
           // A provider circuit can leave queued candidates temporarily
           // unlaunchable. Yield before selecting another source so the API,
           // heartbeat, cancellation, and dashboard polling stay responsive.
@@ -991,25 +1216,42 @@ export async function discover(
         break;
       }
     }
-    if(active.size)await Promise.all(active);
-    if(adaptive)store.db.prepare("UPDATE discovery_queue SET status='expired',updated_at=? WHERE run_id=? AND status='pending'").run(new Date().toISOString(),id);
+    await Promise.all([...active,...(sourcePull ? [sourcePull] : [])]);
+    if (campaign && !controller.signal.aborted && Date.now()<deadlineAt) {
+      const window = {runId:id,asOf:campaign.asOf,profile:campaign.profile};
+      while (!controller.signal.aborted && Date.now()<deadlineAt && store.pendingEnrichments(1,window).length) {
+        store.updateDiscoveryPhase(id,"processing","Resolving vacancy descriptions for Exhaustive Search");
+        await enrichPendingJobs({store,limit:20,context,signal:controller.signal,window});
+      }
+    }
+    if(adaptive&&!exhaustive)store.db.prepare("UPDATE discovery_queue SET status='expired',updated_at=? WHERE run_id=? AND status='pending'").run(new Date().toISOString(),id);
     store.updateDiscoveryPhase(id,"finalizing","Finalizing counters and persisted run history");
     const pending = store.pendingDiscoveryCount(id),selection=store.db.prepare("SELECT limit_count,queued_count,unfilled_count,selection_policy FROM discovery_runs WHERE id=?").get(id) as any,
       durationMs = Date.now() - started,
-      interrupted = controller.signal.aborted;
+      interrupted = controller.signal.aborted && !budgetExpired;
+    if (campaign) {
+      const coverage = store.exhaustiveCoverage(id,JSON.stringify(campaign))!;
+      campaign.stop = interrupted ? "cancelled" : budgetExpired || Date.now()>=deadlineAt || sessionPulls>=MAX_SESSION_PULLS ? "budget"
+        : pending || coverage.pending || coverage.blockedBoards || coverage.pendingDescriptions ? "blocked"
+        : coverage.limited || coverage.unresolvedEvidence ? "coverage-limited"
+        : campaign.units.some(unit=>unit.status==="low-yield") ? "likely-saturated" : "coverage-complete";
+      store.saveExhaustiveCheckpoint(id,campaign);
+      store.updateExhaustiveYield(id);
+    }
     const status = interrupted
       ? "interrupted"
+      : campaign ? (["coverage-complete","likely-saturated","coverage-limited"].includes(campaign.stop??"") ? "completed" : "partial")
       : pending
         ? "partial"
         : counts.errors || counts.partialCollections
           ? "partial"
           : "completed";
     const adaptiveSummary=adaptive?store.db.prepare("SELECT new_strong_count,useful_match_count,weighted_reward FROM discovery_runs WHERE id=?").get(id) as any:undefined;
-    store.recordDiscoveryEvent(id,{phase:"finalizing",type:"run-finished",level:counts.errors?"error":"info",message:adaptive?`Adaptive discovery ${status}: ${(durationMs/60_000).toFixed(1)} minutes · ${adaptiveSummary?.useful_match_count??0} fresh strong within 7 days · ${adaptiveSummary?.new_strong_count??0} strong total · ${counts.errors} errors`:`Discovery ${status}: ${counts.processed} processed of ${selection?.queued_count??counts.processed} queued (${selection?.limit_count??limit} requested), ${selection?.unfilled_count??0} unfilled, ${pending} pending, ${counts.newJobs} new jobs, ${counts.errors} errors`,durationMs,metadata:adaptive?{selectionPolicy:selection?.selection_policy,durationMinutes,queued:selection?.queued_count??counts.processed,newStrong:adaptiveSummary?.new_strong_count??0,freshStrongWithin7Days:adaptiveSummary?.useful_match_count??0}:{selectionPolicy:selection?.selection_policy,requested:selection?.limit_count??limit,queued:selection?.queued_count??counts.processed,unfilled:selection?.unfilled_count??0}});
+    store.recordDiscoveryEvent(id,{phase:"finalizing",type:"run-finished",level:counts.errors?"error":"info",message:campaign?`Exhaustive Search ${status} · ${campaign.stop} · ${adaptiveSummary?.useful_match_count??0} fresh strong matches`:adaptive?`Adaptive discovery ${status}: ${(durationMs/60_000).toFixed(1)} minutes · ${adaptiveSummary?.useful_match_count??0} fresh strong within 7 days · ${adaptiveSummary?.new_strong_count??0} strong total · ${counts.errors} errors`:`Discovery ${status}: ${counts.processed} processed of ${selection?.queued_count??counts.processed} queued (${selection?.limit_count??limit} requested), ${selection?.unfilled_count??0} unfilled, ${pending} pending, ${counts.newJobs} new jobs, ${counts.errors} errors`,durationMs,metadata:adaptive?{selectionPolicy:selection?.selection_policy,durationMinutes,queued:selection?.queued_count??counts.processed,newStrong:adaptiveSummary?.new_strong_count??0,freshStrongWithin7Days:adaptiveSummary?.useful_match_count??0,stop:campaign?.stop}:{selectionPolicy:selection?.selection_policy,requested:selection?.limit_count??limit,queued:selection?.queued_count??counts.processed,unfilled:selection?.unfilled_count??0}});
     store.finishDiscoveryRun(id, {
       status,
       ...counts,
-      durationMs,
+      durationMs:durationMs+(campaign?Number(saved?.duration_ms??0):0),
       checkpoint: { queue: true },
       fetched: counts.fetched,
       newJobs: counts.newJobs,
@@ -1026,6 +1268,7 @@ export async function discover(
     return {
       id,
       status,
+      ...(campaign ? {exhaustive:store.exhaustiveCoverage(id,JSON.stringify(campaign))} : {}),
       processed: counts.processed,
       pending,
       employers: counts.employers,
@@ -1059,6 +1302,7 @@ export async function discover(
     throw error;
   } finally {
     clearInterval(heartbeat);
+    clearTimeout(budgetTimer);
     if (options.handleSignals) process.removeListener("SIGINT", abort);
     options.signal?.removeEventListener("abort", abort);
     if (owned) store.close();

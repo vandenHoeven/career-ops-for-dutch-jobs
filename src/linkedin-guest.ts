@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { loadProfile } from './config.js';
 import { roleSearches } from './role-search.js';
-import type { DiscoveryBatch, DiscoveryCandidate, DiscoverySource, DiscoverySourceArm, FetchContext, ProfileConfig, RawJob } from './types.js';
+import type { DiscoveryBatch, DiscoveryCandidate, DiscoverySource, DiscoverySourceArm, DiscoveryWindow, FetchContext, ProfileConfig, RawJob } from './types.js';
 
 const SEARCH_URL='https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search';
 const DETAIL_URL='https://www.linkedin.com/jobs-guest/jobs/api/jobPosting';
@@ -56,7 +56,7 @@ export function linkedInGuestSourceFromPocReport(payload:unknown):DiscoverySourc
  return {id:SOURCE_ID,label:'LinkedIn Guest (EXPERIMENTAL fixture)',license:'Saved local POC response',kind:'job-feed',experimental:true,async discover(_context,cursor,limit){const page=jobs.slice(cursor,cursor+limit);return {candidates:page.map(candidate),nextCursor:cursor+page.length,total:jobs.length};}};
 }
 
-export interface LinkedInGuestOptions {allowLiveCollection:boolean;keywords?:string;location?:string;maxPerCall?:number}
+export interface LinkedInGuestOptions {allowLiveCollection:boolean;keywords?:string;location?:string;maxPerCall?:number;profile?:ProfileConfig}
 export function linkedInKeywordsFromProfile(profile:ProfileConfig):string{
  const families=[...(profile.preferredRoleFamilies??[]),...(profile.acceptableRoleFamilies??[]),...Object.keys(profile.roleFamilies)],seen=new Set<string>(),terms:string[]=[];
  for(const family of families){
@@ -74,7 +74,7 @@ export function createLinkedInGuestSource(options: LinkedInGuestOptions): Discov
   const location = options.location ?? "Netherlands";
   const maxPerCall = Math.max(1, Math.min(options.maxPerCall ?? 50, 50));
   let firstPull = true;
-  let profile: ProfileConfig | undefined;
+  let profile = options.profile;
   let searchArms: DiscoverySourceArm[] | undefined;
   const listArms = async () => {
     if (searchArms) return searchArms;
@@ -89,7 +89,7 @@ export function createLinkedInGuestSource(options: LinkedInGuestOptions): Discov
     return searchArms;
   };
 
-  async function collect(context: FetchContext, query: string, cursor: number, limit: number, arm?: DiscoverySourceArm): Promise<DiscoveryBatch> {
+  async function collect(context: FetchContext, query: string, cursor: number, limit: number, arm?: DiscoverySourceArm, window?:DiscoveryWindow): Promise<DiscoveryBatch> {
     if (!options.allowLiveCollection) throw new Error("LinkedIn Guest live collection is disabled; confirm permission before enabling it");
     const wanted = Math.max(1, Math.min(limit, maxPerCall));
     const pageBudget = Math.ceil(wanted / 10);
@@ -101,7 +101,11 @@ export function createLinkedInGuestSource(options: LinkedInGuestOptions): Discov
       url.searchParams.set("keywords", query);
       url.searchParams.set("location", location);
       url.searchParams.set("start", String(nextCursor));
-      const cards = parseLinkedInGuestSearch(await context.fetchText(url.toString()));
+      const html = await context.fetchText(url.toString());
+      const cards = parseLinkedInGuestSearch(html);
+      if (window && !cards.length && html.trim() && !/^\s*<!--[^]*-->\s*$/.test(html)) {
+        throw new Error("LinkedIn Guest returned an unrecognized job listing response");
+      }
       const selected = cards.slice(0, wanted - jobs.size);
       for (const job of selected) jobs.set(job.externalId ?? job.url, job);
       nextCursor += selected.length;
@@ -113,15 +117,16 @@ export function createLinkedInGuestSource(options: LinkedInGuestOptions): Discov
     const candidates = [...jobs.values()].map(job => ({ ...candidate(job), searchArmId: arm?.id, searchArmLabel: arm?.label }));
     return {
       candidates, nextCursor, arm,
-      exhaustedReason: exhausted || nextCursor >= 1000 ? (candidates.length ? "end-of-results" : "no-results") : undefined,
+      exhaustedReason: window && nextCursor >= 1000 ? "provider-cap"
+        : exhausted || nextCursor >= 1000 ? (candidates.length ? "end-of-results" : "no-results") : undefined,
     };
   }
 
   return {
     id: SOURCE_ID, label: "LinkedIn Guest (EXPERIMENTAL)", license: "Unofficial guest HTML; live collection requires LinkedIn permission",
     kind: "job-feed", experimental: true, listArms,
-    discoverArm(context, arm, limit, cursor = 0) {
-      return collect(context, String(arm.metadata?.query ?? ""), cursor, limit, arm);
+    discoverArm(context, arm, limit, cursor = 0, window) {
+      return collect(context, String(arm.metadata?.query ?? ""), cursor, limit, arm, window);
     },
     async discover(context, cursor, limit) {
       const query = options.keywords ?? linkedInKeywordsFromProfile(profile ??= await loadProfile());
@@ -134,4 +139,4 @@ export function createLinkedInGuestSource(options: LinkedInGuestOptions): Discov
 }
 
 export function linkedInGuestEnabled():boolean{return process.env.DIEGO_ENABLE_LINKEDIN_GUEST==='true'&&process.env.DIEGO_LINKEDIN_GUEST_PERMISSION_CONFIRMED==='true';}
-export function configuredLinkedInGuestSource():DiscoverySource{return createLinkedInGuestSource({allowLiveCollection:linkedInGuestEnabled(),keywords:process.env.DIEGO_LINKEDIN_GUEST_KEYWORDS,location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION});}
+export function configuredLinkedInGuestSource(profile?:ProfileConfig):DiscoverySource{return createLinkedInGuestSource({allowLiveCollection:linkedInGuestEnabled(),keywords:process.env.DIEGO_LINKEDIN_GUEST_KEYWORDS,location:process.env.DIEGO_LINKEDIN_GUEST_LOCATION,profile});}

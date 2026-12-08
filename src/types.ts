@@ -41,6 +41,7 @@ export interface LocationAccessAssessment {
 }
 
 export interface SourceConfig {
+  exhaustive?: boolean;
   id: string;
   company: string;
   careersUrl: string;
@@ -188,6 +189,8 @@ export interface EmployerBoard {
 }
 
 export interface DiscoveryCandidate {
+  exhaustiveCollection?: { cursor?:string };
+  publicationDateNeeded?: boolean;
   contributingSources?: string[];
   cursor?: string;
   searchArmId?: string;
@@ -200,14 +203,15 @@ export interface DiscoveryCandidate {
 }
 
 export interface DiscoverySourceArm { id:string; label:string; metadata?:Record<string,unknown>; }
-export interface DiscoveryBatch { candidates:DiscoveryCandidate[]; nextCursor:number; total?:number; arm?:DiscoverySourceArm; exhaustedReason?:"all-arms-queried"|"cooling-down"|"no-results"|"end-of-results"; }
+export interface DiscoveryBatch { candidates:DiscoveryCandidate[]; nextCursor:number; total?:number; arm?:DiscoverySourceArm; exhaustedReason?:"all-arms-queried"|"cooling-down"|"no-results"|"end-of-results"|"provider-cap"; }
+export interface DiscoveryWindow { asOf:string; signal:AbortSignal; }
 
 export interface DiscoverySource {
   id: string; label: string; license: string; kind: "board-directory" | "job-feed";
   experimental?: boolean;
-  discover(context: FetchContext, cursor: number, limit: number): Promise<DiscoveryBatch>;
+  discover(context: FetchContext, cursor: number, limit: number, window?:DiscoveryWindow): Promise<DiscoveryBatch>;
   listArms?():Promise<DiscoverySourceArm[]>;
-  discoverArm?(context:FetchContext,arm:DiscoverySourceArm,limit:number,cursor?:number):Promise<DiscoveryBatch>;
+  discoverArm?(context:FetchContext,arm:DiscoverySourceArm,limit:number,cursor?:number,window?:DiscoveryWindow):Promise<DiscoveryBatch>;
 }
 
 export type DiscoveryAttemptResult = "matched" | "no-netherlands-jobs" | "empty-board" | "unsupported" | "board-not-found" | "timeout" | "rate-limited" | "network-error" | "parse-error" | "invalid-record";

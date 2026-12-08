@@ -14,11 +14,14 @@ export class DiscoveryWorkerManager {
   constructor(
     private readonly callbacks: WorkerCallbacks = {},
     private readonly workerUrl = new URL("./discovery-worker.js", import.meta.url),
+    private readonly databasePath?: string,
   ) {}
 
-  start(id: string, durationMinutes: DiscoveryDurationMinutes): void {
+  start(id: string, durationMinutes: DiscoveryDurationMinutes): void;
+  start(id: string, durationMinutes: number, mode: "exhaustive", resume?: boolean): void;
+  start(id: string, durationMinutes: number, mode?: "exhaustive", resume?: boolean): void {
     if (this.workers.has(id)) throw new Error(`Discovery ${id} is already running`);
-    const worker = new Worker(this.workerUrl, { workerData: { id, durationMinutes } });
+    const worker = new Worker(this.workerUrl, { workerData: { id, durationMinutes, mode, resume, databasePath:this.databasePath } });
     const managed: ManagedWorker = { worker, reported: false, stopping: false };
     this.workers.set(id, managed);
     worker.on("message", (message: any) => {

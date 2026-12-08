@@ -1,4 +1,4 @@
-import { canonicalizeUrl, detectWorkArrangement, evaluateJob, fingerprint, stableJobId } from './core.js';
+import { canonicalApplicationUrl, canonicalizeUrl, detectWorkArrangement, evaluateJob, fingerprint, stableJobId } from './core.js';
 import { profileFingerprint, SCORING_VERSION, scoreJob } from './scoring.js';
 import { Store } from './database.js';
 import type { DiscoveryCandidate, JobPosting, ProfileConfig, ProviderId, RawJob } from './types.js';
@@ -10,6 +10,7 @@ export interface ProcessingOptions {
   scanId?: string; discoveryRunId?: string; candidateId?: string; boardUrl?: string;
   existingId?: string; enrichmentStatus?: string; enrichmentError?: string;
   firstSeenAt?:string;
+  publicationWindowEnd?: string;
   candidate?: DiscoveryCandidate; employerId?: string;
 }
 function optionalText(value:unknown):string|undefined {
@@ -47,9 +48,9 @@ export function processJob(job: RawJob, options: ProcessingOptions) {
   if(job.description)job={...job,description:plainText(job.description)};
   const { store, profile } = options, print = fingerprint(job), url = canonicalizeUrl(job.url);
   const priorColumns = 'id,record_kind,description,summary,enrichment_status';
-  const prior = (options.existingId ? store.db.prepare(`SELECT ${priorColumns} FROM jobs WHERE id=?`).get(options.existingId)
-    : store.db.prepare(`SELECT ${priorColumns} FROM jobs WHERE canonical_url=?`).get(url)
-      ?? store.db.prepare(`SELECT ${priorColumns} FROM jobs WHERE fingerprint=? LIMIT 1`).get(print)) as
+  const stableId = stableJobId(options.provider,job);
+  const resolvedId = options.existingId ?? store.jobIdFor(stableId,url,canonicalApplicationUrl(job.applyUrl),options.provider,job.externalId);
+  const prior = store.db.prepare(`SELECT ${priorColumns} FROM jobs WHERE id=?`).get(resolvedId) as
         { id: string; record_kind: string; description?: string; summary?: string; enrichment_status?: string } | undefined;
   let enrichmentStatus = options.enrichmentStatus ?? 'not-needed';
   if (prior?.record_kind === 'posting') {
@@ -63,14 +64,14 @@ export function processJob(job: RawJob, options: ProcessingOptions) {
   }
   if(job.countryCode||job.structuredRoleTerms)job={...job,raw:{...(job.raw as any),...(job.countryCode?{_diegoCountryCode:job.countryCode}:{}),...(job.structuredRoleTerms?{_diegoStructuredRoleTerms:job.structuredRoleTerms}:{})}};
   const decision=evaluateJob(job,profile);
-  const now=new Date().toISOString(), posting: JobPosting={...job,id:stableJobId(options.provider,job),provider:options.provider,sourceId:options.sourceId,canonicalUrl:url,workArrangement:job.workArrangement??detectWorkArrangement(job),roleFamily:decision.roleFamily,matchEvidence:decision.evidence,matchState:decision.matchState,firstSeenAt:options.firstSeenAt??now,lastSeenAt:now,status:'active'};
+  const now=new Date().toISOString(), posting: JobPosting={...job,id:resolvedId,provider:options.provider,sourceId:options.sourceId,canonicalUrl:url,workArrangement:job.workArrangement??detectWorkArrangement(job),roleFamily:decision.roleFamily,matchEvidence:decision.evidence,matchState:decision.matchState,firstSeenAt:options.firstSeenAt??now,lastSeenAt:now,status:'active'};
   // Lightweight audit rows share job identities so excluded/all views remain inspectable.
   const snapshot=decision.retain?job:{company:job.company,title:job.title,location:job.location,countryCode:job.countryCode,url:job.url,externalId:job.externalId,summary:job.summary?.slice(0,2000),structuredRoleTerms:job.structuredRoleTerms,raw:{countryCode:job.countryCode??(job.raw as any)?._diegoCountryCode??(job.raw as any)?.countryCode,country:(job.raw as any)?.country,jobLocation:(job.raw as any)?.jobLocation,jobLocationType:(job.raw as any)?.jobLocationType,applicantLocationRequirements:(job.raw as any)?.applicantLocationRequirements,_diegoStructuredRoleTerms:job.structuredRoleTerms??(job.raw as any)?._diegoStructuredRoleTerms}};
   const full=decision.retain||prior?.record_kind==='posting';
   let id=options.existingId??prior?.id, write:'new'|'refreshed'|undefined;
   if(options.scanId && !options.existingId) {
     write=store.upsertJob(full?posting:{...posting,...snapshot,description:undefined},print,options.scanId,{discoveryRunId:options.discoveryRunId,candidateId:options.candidateId,boardUrl:options.boardUrl});
-    id=store.jobIdFor(posting.id,url,print);
+    id=resolvedId;
     for(const sourceId of options.candidate?.contributingSources??[])if(sourceId!==options.sourceId)store.db.prepare('INSERT OR IGNORE INTO source_observations(job_id,scan_id,source_id,provider,observed_url,observed_at,board_url) VALUES(?,?,?,?,?,?,?)').run(id,options.scanId,sourceId,options.provider,job.url,now,options.boardUrl??null);
   }
   if(id) {
@@ -87,8 +88,12 @@ export function processJob(job: RawJob, options: ProcessingOptions) {
   }
   // Unrelated/excluded records keep identity and compact evidence, not whole page bodies.
   store.recordDecision({jobId:id,url,sourceId:options.sourceId,runId:options.scanId,profileFingerprint:profileFingerprint(profile),decision,job:snapshot});
-  if(options.candidate && decision.retain && (!job.description || job.description.length<160) && options.enrichmentStatus!=='complete') {
-    store.queueEnrichment(stableJobId('enrichment',job),job,options.candidate,options.employerId,options.discoveryRunId??options.scanId??'reevaluation');
+  const updatedAt = (job.raw as any)?.updated_at;
+  const publicationDateNeeded = Boolean(options.publicationWindowEnd && options.provider==="greenhouse" && !job.postedAt &&
+    (!updatedAt || Date.parse(updatedAt)>=Date.parse(options.publicationWindowEnd)-7*86_400_000));
+  if(options.candidate && decision.retain && (publicationDateNeeded || !job.description || job.description.length<160) && options.enrichmentStatus!=='complete') {
+    const candidate = publicationDateNeeded ? {...options.candidate,publicationDateNeeded:true} : options.candidate;
+    store.queueEnrichment(stableJobId(publicationDateNeeded?'publication-date':'enrichment',job),job,candidate,options.employerId,options.discoveryRunId??options.scanId??'reevaluation');
   }
   return {decision,id,write,job};
 }
